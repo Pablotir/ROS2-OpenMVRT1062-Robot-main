@@ -1166,6 +1166,9 @@ class SmolVLM2Verifier:
         if self.model is not None:
             return True
         try:
+            import PIL
+            import PIL.Image
+            import PIL.ImagePalette
             import transformers
             from transformers import AutoProcessor
             try:

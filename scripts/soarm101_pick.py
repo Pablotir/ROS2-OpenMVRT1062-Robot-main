@@ -1215,6 +1215,10 @@ class SmolVLM2Verifier:
                 ip = self.processor.image_processor
                 if hasattr(ip, "do_image_splitting"):
                     ip.do_image_splitting = False
+                if hasattr(ip, "size") and isinstance(ip.size, dict) and "longest_edge" in ip.size:
+                    ip.size["longest_edge"] = 512
+                if hasattr(ip, "max_image_size") and isinstance(ip.max_image_size, dict) and "longest_edge" in ip.max_image_size:
+                    ip.max_image_size["longest_edge"] = 512
             self.model = _VLMAutoModel.from_pretrained(self.model_id, torch_dtype=self.dtype).to(self.device)
             self.model.eval()
             self._yes_ids = self._collect_token_ids(["Yes", "yes", "YES"])

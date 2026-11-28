@@ -250,7 +250,7 @@ PAN_ZERO_OFFSET_DEG       = -4.6
 PAN_MIN_DEG               = -113.8
 PAN_MAX_DEG               =  113.8
 LIFT_MIN_DEG              = -110.0
-LIFT_MAX_DEG              =  112.0   # Prevents over-extended downward plunge past table
+LIFT_MAX_DEG              =  150.0   # Used by VectorizedSO101GraspSolver
 ELBOW_MIN_DEG             = -120.0
 ELBOW_MAX_DEG             =  90.0
 WRIST_FLEX_MIN_DEG        = -135.0
@@ -1970,9 +1970,9 @@ class VectorizedSO101GraspSolver:
         y_thickness = T_wrist_targets[:, :3, 1]
         w_val = widths if widths is not None else 40.0
         lowest_finger_z = zw + 15.0 * z_proj_hat[:, 2] - 0.5 * w_val * np.abs(x_closing[:, 2]) - 8.0 * np.abs(y_thickness[:, 2])
-        margin = -5.0 if is_flat_lying else self.table_z_margin_mm
-        hub_clearance = (zw >= max(Z_FLOOR_LIMIT + 15.0, Z_table + 10.0)) if is_flat_lying else (zw >= Z_FLOOR_LIMIT)
-        table_clearance_mask = (lowest_finger_z >= max(Z_FLOOR_LIMIT, Z_table + margin)) & hub_clearance
+        margin = -25.0 if is_flat_lying else self.table_z_margin_mm
+        hub_clearance = (zw >= (Z_table + 10.0)) if is_flat_lying else True
+        table_clearance_mask = (lowest_finger_z >= (Z_table + margin)) & hub_clearance
 
         valid_mask = (
             reach_mask

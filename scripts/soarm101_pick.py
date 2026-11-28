@@ -443,7 +443,7 @@ class RealSenseStream:
         self._profile = None
         self._bgr_convert = False
 
-        target_fps_list = [90, 60, 30, 15] if (not fps or fps <= 0) else [fps, 90, 60, 30, 15]
+        target_fps_list = [30, 15] if (not fps or fps <= 0) else [fps, 30, 15]
         target_fps_list = list(dict.fromkeys(target_fps_list))
 
         candidates = []
@@ -484,8 +484,16 @@ class RealSenseStream:
             print(f"   🔍 Actual color format: {self._color_format}")
 
         self._colorizer = None
-        depth_sensor = self._profile.get_device().first_depth_sensor()
+        device = self._profile.get_device()
+        depth_sensor = device.first_depth_sensor()
         self._depth_scale = depth_sensor.get_depth_scale()
+        # Ensure indoor auto-exposure is enabled on D405 color/RGB sensor (avoids dim frames)
+        try:
+            for sensor in device.query_sensors():
+                if sensor.supports(rs.option.enable_auto_exposure):
+                    sensor.set_option(rs.option.enable_auto_exposure, 1.0)
+        except Exception:
+            pass
 
         self._lock = threading.Lock()
         self._color = np.zeros((height, width, 3), dtype=np.uint8)
@@ -1092,7 +1100,7 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[str]]:
     if base_noun is None:
         base_noun = words[-1] if words else "object"
 
-    checks = [f"Is the main object a {base_noun}?"]
+    checks = [f"Is the object a {base_noun} (even if crushed, deformed, or missing its cap)?"]
 
     # Detect multi-word state/condition phrases first, then remaining descriptors
     if any(p in desc_low for p in ("cap removed", "no cap", "without cap", "without a cap", "cap off", "uncapped")):
@@ -1220,14 +1228,19 @@ class SmolVLM2Verifier:
 
         from PIL import Image as PILImage
         _, checks = extract_base_object_and_checks(target_desc)
-        numbered = "\n".join(f"{i + 1}: {q}" for i, q in enumerate(checks))
+        numbered = "\n".join(f"{i + 1}) {q}" for i, q in enumerate(checks))
         prompt_text = (
-            f"Look closely at the object in this image and answer ONLY YES or NO for each numbered check:\n"
+            f"Inspect this object carefully:\n"
             f"{numbered}\n"
-            f"Output format (exact):\n" + "\n".join(f"{i + 1}: YES or NO" for i in range(len(checks)))
+            f"Reply ONLY with check numbers and Y or N (e.g. 1:Y 2:N)."
         )
 
-        rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+        proc_crop = _enhance_low_light(crop_bgr)
+        ch, cw = proc_crop.shape[:2]
+        if max(ch, cw) > 384:
+            s = 384.0 / float(max(ch, cw))
+            proc_crop = cv2.resize(proc_crop, (max(32, int(cw * s)), max(32, int(ch * s))), interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(proc_crop, cv2.COLOR_BGR2RGB)
         pil_img = PILImage.fromarray(rgb)
         messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]}]
         prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True)
@@ -1239,30 +1252,29 @@ class SmolVLM2Verifier:
 
         t0 = time.perf_counter()
         with torch.inference_mode():
-            out_ids = self.model.generate(**inputs, max_new_tokens=18, do_sample=False)
+            out_ids = self.model.generate(**inputs, max_new_tokens=10, do_sample=False)
         gen_ids = out_ids[:, inputs["input_ids"].shape[1]:]
         raw_out = self.processor.batch_decode(gen_ids, skip_special_tokens=True)[0].strip()
         dt_ms = (time.perf_counter() - t0) * 1000.0
-        print(f"   🧠 SmolVLM2 ({dt_ms:.0f} ms): {raw_out.replace(chr(10), ' | ')}")
 
         import re
         verdicts: Dict[int, bool] = {}
-        for line in raw_out.splitlines():
-            m = re.match(r"^\s*(\d+)\s*[:.\-)]?\s*(yes|no|true|false)", line.strip(), re.IGNORECASE)
-            if m:
-                idx = int(m.group(1))
-                verdicts[idx] = m.group(2).lower() in ("yes", "true")
+        for m in re.finditer(r"(\d+)\s*[:.\-)]?\s*(yes|no|true|false|y|n)\b", raw_out, re.IGNORECASE):
+            verdicts[int(m.group(1))] = m.group(2).lower() in ("yes", "true", "y")
+
+        if len(verdicts) < len(checks):
+            tokens = re.findall(r"\b(yes|no|true|false|y|n)\b", raw_out.lower())
+            for idx, tok in enumerate(tokens[:len(checks)]):
+                verdicts.setdefault(idx + 1, tok in ("yes", "true", "y"))
+
+        summary = " | ".join(
+            f"{i + 1}:{'YES' if verdicts.get(i + 1) else ('NO' if (i + 1) in verdicts else '?')}"
+            for i in range(len(checks))
+        )
+        print(f"   🧠 SmolVLM2 ({dt_ms:.0f} ms): [{summary}] (raw='{raw_out.replace(chr(10), ' ')}')")
 
         if len(verdicts) >= len(checks):
-            all_ok = all(verdicts.get(i + 1, False) for i in range(len(checks)))
-            return all_ok, raw_out
-
-        # Fallback: extract ordered yes/no tokens
-        tokens = re.findall(r"\b(yes|no|true|false)\b", raw_out.lower())
-        if len(tokens) >= len(checks):
-            all_ok = all(t in ("yes", "true") for t in tokens[:len(checks)])
-            return all_ok, raw_out
-
+            return all(verdicts.get(i + 1, False) for i in range(len(checks))), raw_out
         return False, raw_out
 
 
@@ -2669,11 +2681,15 @@ def derotate_detections(raw_result, rot_type: str, orig_w: int, orig_h: int) -> 
 _ROT_CYCLE_IDX = 0
 
 
+_GAMMA_LUT_14 = np.array([min(255, int(((i / 255.0) ** (1.0 / 1.45)) * 255.0)) for i in range(256)], dtype=np.uint8)
+
+
 def _enhance_low_light(frame: np.ndarray) -> np.ndarray:
-    """Boost local contrast on dark or transparent/shiny objects via LAB CLAHE."""
-    if float(np.mean(frame)) >= 95.0:
+    """Brighten dim indoor D405 frames via gamma lift + LAB CLAHE."""
+    if float(np.mean(frame)) >= 115.0:
         return frame
-    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    lifted = cv2.LUT(frame, _GAMMA_LUT_14)
+    lab = cv2.cvtColor(lifted, cv2.COLOR_BGR2LAB)
     l_ch, a_ch, b_ch = cv2.split(lab)
     clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
     return cv2.cvtColor(cv2.merge((clahe.apply(l_ch), a_ch, b_ch)), cv2.COLOR_LAB2BGR)
@@ -3108,7 +3124,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
     STATE = "SEARCHING"
     sweep_dir = 1.0
     sweep_pan = START_POS["shoulder_pan.pos"]
-    rejection_cache = RejectionCache3D(radius_mm=120.0, vacate_s=1.2)
+    rejection_cache = RejectionCache3D(radius_mm=120.0, vacate_s=3.5)
     _arm_is_stowed = [False]
 
     def _emergency_stow():

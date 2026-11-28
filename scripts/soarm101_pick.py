@@ -1104,12 +1104,12 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[str]]:
 
     # Detect multi-word state/condition phrases first, then remaining descriptors
     if any(p in desc_low for p in ("cap removed", "no cap", "without cap", "without a cap", "cap off", "uncapped")):
-        checks.append("Does the bottle have its cap removed / no cap on?")
+        checks.append("Is the bottle cap missing or removed (open top with NO cap screwed on)?")
     elif any(p in desc_low for p in ("cap on", "with cap", "with a cap", "capped")):
-        checks.append("Does the bottle have its cap on?")
+        checks.append("Does the bottle have its cap screwed on?")
 
     if any(p in desc_low for p in ("crushed", "squished", "dented", "crumpled")):
-        checks.append("Does the object look crushed, squished, or crumpled?")
+        checks.append("Is this bottle crushed, dented, bent, or crumpled (not smooth and intact)?")
 
     if any(p in desc_low for p in ("folded", "creased")):
         checks.append("Is the object folded?")
@@ -3296,12 +3296,12 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
             cv2.circle(display, (obj_px, obj_py), 6, (0, 255, 0), -1)
             cv2.putText(display, f"YOLO: {TARGET_DESC}", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
 
-            # Generous context crop so SmolVLM2 sees the FULL object body even if YOLO boxed only the cap/neck
-            pad_x = max(90, int(0.65 * (x2 - x1)))
-            pad_y = max(90, int(0.65 * (y2 - y1)))
+            # Tight-but-complete crop when YOLO already boxed the full object; pad more only on small fragments
+            bw, bh = (x2 - x1), (y2 - y1)
+            pad_x = max(20, int(0.15 * bw)) if (bw >= 80 and bh >= 80) else max(70, int(0.50 * bw))
+            pad_y = max(20, int(0.15 * bh)) if (bw >= 80 and bh >= 80) else max(70, int(0.50 * bh))
             vx1, vy1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
             vx2, vy2 = min(w, x2 + pad_x), min(h, y2 + pad_y)
-            cv2.rectangle(display, (vx1, vy1), (vx2, vy2), (255, 0, 255), 1)
             _show_frame("Picker Vision", _make_vis(display, depth_colormap))
             if not HEADLESS:
                 cv2.waitKey(1)

@@ -1166,13 +1166,20 @@ class SmolVLM2Verifier:
         if self.model is not None:
             return True
         try:
-            from transformers import AutoProcessor, AutoModelForImageTextToText
+            import transformers
+            from transformers import AutoProcessor
+            try:
+                from transformers import AutoModelForImageTextToText as _VLMAutoModel
+            except ImportError:
+                print(f"   ⚠️  transformers {transformers.__version__} is too old for SmolVLM2 (needs >= 4.49.0).")
+                print("   👉 Run: pip3 install --upgrade \"transformers>=4.49.0\"")
+                from transformers import AutoModelForVision2Seq as _VLMAutoModel
             print(f"🧠 Loading {self.model_id} ({self.device})...")
             self.processor = AutoProcessor.from_pretrained(self.model_id)
             if hasattr(self.processor, "image_processor") and hasattr(self.processor.image_processor, "do_image_splitting"):
                 self.processor.image_processor.do_image_splitting = False
             dtype = torch.float16 if self.device == "cuda" else torch.float32
-            self.model = AutoModelForImageTextToText.from_pretrained(self.model_id, torch_dtype=dtype).to(self.device)
+            self.model = _VLMAutoModel.from_pretrained(self.model_id, torch_dtype=dtype).to(self.device)
             self.model.eval()
             print("   ✅ SmolVLM2-500M ready (do_image_splitting=False)")
             return True

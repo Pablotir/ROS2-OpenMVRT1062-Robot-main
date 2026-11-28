@@ -1061,15 +1061,187 @@ def forward_kinematics(q: Dict[str, float]) -> np.ndarray:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# Stage 0 Hook: Mini-VLM Batch Attribute Gate (SmolVLM2-500M Integration Target)
+# Stage 0: SmolVLM2-500M Batch Attribute Gate & 3D-Space Rejection Cache
 # ═══════════════════════════════════════════════════════════════════════════════
+SMOLVLM_MODEL_ID = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
+
+_BASE_OBJECT_NOUNS = [
+    "bottle", "flask", "jug", "cup", "mug", "glass", "can", "tin",
+    "ball", "sphere", "phone", "smartphone", "box", "carton", "cube",
+    "block", "bowl", "plate", "book", "notebook", "remote", "controller",
+    "shoe", "bag", "pillow", "pen", "pencil", "marker", "key", "keys",
+    "cloth", "towel", "shirt", "sock", "glove", "apple", "orange", "banana",
+]
+
+
+def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[str]]:
+    """
+    Splits a complex user phrase (e.g. 'bottle with cap removed', 'crushed bottle',
+    'folded blue shirt', 'sparkly glittery cup') into:
+      1. base_noun: single object class for fast YOLO-World detection
+      2. checks:    list of attribute/state conditions for SmolVLM2 batch verification
+    """
+    desc_low = target_desc.strip().lower()
+    words = [w.strip(".,!?;:'\"") for w in desc_low.split() if w.strip(".,!?;:'\"")]
+
+    base_noun = None
+    for noun in _BASE_OBJECT_NOUNS:
+        if noun in words or noun in desc_low:
+            base_noun = noun
+            break
+    if base_noun is None:
+        base_noun = words[-1] if words else "object"
+
+    checks = [f"Is the main object a {base_noun}?"]
+
+    # Detect multi-word state/condition phrases first, then remaining descriptors
+    if any(p in desc_low for p in ("cap removed", "no cap", "without cap", "without a cap", "cap off", "uncapped")):
+        checks.append("Does the bottle have its cap removed / no cap on?")
+    elif any(p in desc_low for p in ("cap on", "with cap", "with a cap", "capped")):
+        checks.append("Does the bottle have its cap on?")
+
+    if any(p in desc_low for p in ("crushed", "squished", "dented", "crumpled")):
+        checks.append("Does the object look crushed, squished, or crumpled?")
+
+    if any(p in desc_low for p in ("folded", "creased")):
+        checks.append("Is the object folded?")
+
+    if any(p in desc_low for p in ("sparkly", "glittery", "glitter", "shiny", "metallic")):
+        checks.append("Does the object look sparkly, glittery, or shiny?")
+
+    # Any remaining descriptive words (colors, materials, sizes)
+    handled = set(_BASE_OBJECT_NOUNS) | {
+        "with", "a", "an", "the", "that", "has", "been", "is", "are", "of",
+        "cap", "removed", "no", "without", "off", "on", "uncapped", "capped",
+        "crushed", "squished", "dented", "crumpled", "folded", "creased",
+        "sparkly", "glittery", "glitter", "shiny", "metallic", "looks", "look",
+    }
+    extra_attrs = [w for w in words if w not in handled]
+    if extra_attrs:
+        checks.append(f"Does the object match these attributes: {', '.join(extra_attrs)}?")
+
+    return base_noun, checks
+
+
+class RejectionCache3D:
+    """Caches rejected 3D object centroids (arm base frame) so YOLO-World skips them."""
+
+    def __init__(self, radius_mm: float = 120.0, ttl_s: float = 30.0):
+        self.radius_mm = radius_mm
+        self.ttl_s = ttl_s
+        self._entries: List[Tuple[float, float, float, float, str]] = []
+
+    def _prune(self):
+        now = time.time()
+        self._entries = [e for e in self._entries if (now - e[3]) <= self.ttl_s]
+
+    def add(self, xyz_base: Tuple[float, float, float], reason: str = "rejected"):
+        self._prune()
+        self._entries.append((xyz_base[0], xyz_base[1], xyz_base[2], time.time(), reason))
+        print(f"   🚫 Cached 3D rejection at ({xyz_base[0]:+.0f}, {xyz_base[1]:+.0f}, {xyz_base[2]:+.0f}) mm [{reason}]")
+
+    def is_rejected(self, xyz_base: Optional[Tuple[float, float, float]]) -> bool:
+        if xyz_base is None:
+            return False
+        self._prune()
+        for rx, ry, rz, _, _ in self._entries:
+            if math.sqrt((xyz_base[0] - rx) ** 2 + (xyz_base[1] - ry) ** 2 + (xyz_base[2] - rz) ** 2) <= self.radius_mm:
+                return True
+        return False
+
+
+class SmolVLM2Verifier:
+    """
+    Single-pass batched Mini-VLM verifier using HuggingFaceTB/SmolVLM2-500M-Video-Instruct.
+    Uses do_image_splitting=False on a tight ROI crop for fast (~150-350 ms) Jetson inference.
+    """
+
+    def __init__(self, model_id: str = SMOLVLM_MODEL_ID):
+        self.model_id = model_id
+        self.processor = None
+        self.model = None
+        self.device = "cuda" if (torch is not None and torch.cuda.is_available()) else "cpu"
+
+    def load(self) -> bool:
+        if self.model is not None:
+            return True
+        try:
+            from transformers import AutoProcessor, AutoModelForImageTextToText
+            print(f"🧠 Loading {self.model_id} ({self.device})...")
+            self.processor = AutoProcessor.from_pretrained(self.model_id)
+            if hasattr(self.processor, "image_processor") and hasattr(self.processor.image_processor, "do_image_splitting"):
+                self.processor.image_processor.do_image_splitting = False
+            dtype = torch.float16 if self.device == "cuda" else torch.float32
+            self.model = AutoModelForImageTextToText.from_pretrained(self.model_id, torch_dtype=dtype).to(self.device)
+            self.model.eval()
+            print("   ✅ SmolVLM2-500M ready (do_image_splitting=False)")
+            return True
+        except Exception as e:
+            print(f"   ⚠️  SmolVLM2 load failed ({e}) — running without VLM gate")
+            self.model = None
+            return False
+
+    def verify(self, crop_bgr: np.ndarray, target_desc: str) -> Tuple[bool, str]:
+        if self.model is None or self.processor is None:
+            return True, "vlm_unavailable_passthrough"
+
+        from PIL import Image as PILImage
+        _, checks = extract_base_object_and_checks(target_desc)
+        numbered = "\n".join(f"{i + 1}. {q}" for i, q in enumerate(checks))
+        prompt_text = (
+            f"Inspect this cropped object image. Answer YES or NO for each check:\n"
+            f"{numbered}\n"
+            f"Reply ONLY with a compact JSON object mapping check number to true/false, e.g. {{\"1\": true, \"2\": false}}."
+        )
+
+        rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+        pil_img = PILImage.fromarray(rgb)
+        messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]}]
+        prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True)
+        inputs = self.processor(text=prompt, images=[pil_img], return_tensors="pt").to(self.device)
+
+        t0 = time.perf_counter()
+        with torch.inference_mode():
+            out_ids = self.model.generate(**inputs, max_new_tokens=48, do_sample=False)
+        gen_ids = out_ids[:, inputs["input_ids"].shape[1]:]
+        raw_out = self.processor.batch_decode(gen_ids, skip_special_tokens=True)[0].strip()
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        print(f"   🧠 SmolVLM2 ({dt_ms:.0f} ms): {raw_out}")
+
+        # Parse JSON booleans; fall back to keyword check if formatting varies
+        try:
+            start, end = raw_out.find("{"), raw_out.rfind("}")
+            if start != -1 and end != -1:
+                parsed = json.loads(raw_out[start:end + 1])
+                all_ok = all(bool(v) for v in parsed.values()) and len(parsed) >= len(checks)
+                return all_ok, raw_out
+        except Exception:
+            pass
+
+        low = raw_out.lower()
+        passed = ("false" not in low) and ("no" not in low.split()) and ("true" in low or "yes" in low)
+        return passed, raw_out
+
+
+def setup_smolvlm2():
+    """Permanently download & cache SmolVLM2-500M-Video-Instruct on the Jetson."""
+    print(f"📥 Downloading {SMOLVLM_MODEL_ID} to local HuggingFace cache...")
+    v = SmolVLM2Verifier()
+    if v.load():
+        print("✅ SmolVLM2-500M permanently cached and verified!")
+    else:
+        print("❌ Failed to download/load SmolVLM2-500M.")
+
+
+_VLM_VERIFIER: Optional[SmolVLM2Verifier] = None
+
+
 def verify_target_attributes(crop_bgr: np.ndarray, target_desc: str) -> bool:
-    """
-    Baseline Stage 0 pass-through hook.
-    In Step 3, this will run single-pass batched SmolVLM2-500M verification on the
-    last confirmed YOLO-World crop before grasp computation.
-    """
-    return True
+    """Stage 0 batched SmolVLM2-500M attribute verification."""
+    if _VLM_VERIFIER is None:
+        return True
+    passed, _ = _VLM_VERIFIER.verify(crop_bgr, target_desc)
+    return passed
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2743,8 +2915,8 @@ def run_benchmark():
 # ═══════════════════════════════════════════════════════════════════════════════
 # Automatic Option 4 Pick-and-Place Loop
 # ═══════════════════════════════════════════════════════════════════════════════
-def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = None):
-    global T_CAM_WRIST, TARGET_DESC, YOLO_CLASS_ID, TARGET_CLASS_IDS
+def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = None, use_vlm: bool = True):
+    global T_CAM_WRIST, TARGET_DESC, YOLO_CLASS_ID, TARGET_CLASS_IDS, _VLM_VERIFIER
 
     _init_display_mode()
     print("🚀 Initialising SO-ARM101 RealSense D405 + AnyGrasp Pick-and-Place Pipeline...")
@@ -2784,7 +2956,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                 pass
 
     if "world" in chosen_path.lower() or hasattr(model, "set_classes"):
-        user_target = TARGET_DESC.strip().lower()
+        base_noun, vlm_checks = extract_base_object_and_checks(TARGET_DESC)
         VOCAB_SYNONYMS = {
             "phone": ["cell phone", "smartphone", "phone", "mobile phone"],
             "smartphone": ["cell phone", "smartphone", "phone", "mobile phone"],
@@ -2795,11 +2967,11 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
             "ball": ["ball", "tennis ball", "sports ball"],
             "box": ["box", "carton", "cube"],
         }
-        query_variants = VOCAB_SYNONYMS.get(user_target, [user_target])
+        query_variants = VOCAB_SYNONYMS.get(base_noun, [base_noun])
         model.set_classes(query_variants)
         TARGET_CLASS_IDS = list(range(len(query_variants)))
         YOLO_CLASS_ID = 0
-        print(f"   🌍 YOLO-World loaded with synonyms: {query_variants} (Class IDs: {TARGET_CLASS_IDS})")
+        print(f"   🌍 YOLO-World base='{base_noun}' synonyms={query_variants} | SmolVLM2 checks={len(vlm_checks)}")
     else:
         TARGET_CLASS_IDS = [YOLO_CLASS_ID]
         print(f"   🎯 Standard YOLO targeting class {YOLO_CLASS_ID} ('{TARGET_DESC}')")
@@ -2832,6 +3004,10 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
             print("   ✅ Contact-GraspNet 6-DoF warmup complete")
         except Exception as e:
             print(f"   ⚠️ Contact-GraspNet warmup note: {e}")
+
+    if use_vlm:
+        _VLM_VERIFIER = SmolVLM2Verifier()
+        _VLM_VERIFIER.load()
 
     try:
         robot = connect_robot()
@@ -2867,6 +3043,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
     STATE = "SEARCHING"
     sweep_dir = 1.0
     sweep_pan = START_POS["shoulder_pan.pos"]
+    rejection_cache = RejectionCache3D(radius_mm=120.0, ttl_s=30.0)
     _arm_is_stowed = [False]
 
     def _emergency_stow():
@@ -2955,6 +3132,12 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                         cv2.putText(display, "OUT OF DEPTH FOV", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
                         continue
 
+                    cand_base_xyz = depth_to_arm_target(depth_sample, robot, penetration_mm=0.0, verbose=False)
+                    if rejection_cache.is_rejected(cand_base_xyz):
+                        cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 128, 255), 2)
+                        cv2.putText(display, "REJECTED (3D CACHED)", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 128, 255), 2)
+                        continue
+
                     target_box, target_box_idx = box, i
                     cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 255, 0), 2)
                     cv2.putText(display, f"YOLO: {TARGET_DESC}", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
@@ -2992,9 +3175,14 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
             if not HEADLESS:
                 cv2.waitKey(1)
 
-            # Stage 0 Attribute Verification Hook (Step 3 will enable SmolVLM2 here)
+            # Stage 0 Attribute Verification (SmolVLM2-500M Batch Gate + 3D Rejection Cache)
             crop = color[max(0, y1 - 50):min(h, y2 + 50), max(0, x1 - 50):min(w, x2 + 50)]
             if crop.size == 0 or not verify_target_attributes(crop, TARGET_DESC):
+                rej_cam = cap.get_xyz((x1 + x2) // 2, (y1 + y2) // 2, search_w=20, search_h=20)
+                if rej_cam is not None:
+                    rej_base = depth_to_arm_target(rej_cam, robot, penetration_mm=0.0, verbose=False)
+                    if rej_base is not None:
+                        rejection_cache.add(rej_base, reason=TARGET_DESC)
                 STATE = "SEARCHING"
                 time.sleep(0.2)
                 continue
@@ -3241,13 +3429,18 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Unified SO-ARM101 Automatic Pick-and-Place Pipeline (Option 4 + AnyGrasp)")
+    parser = argparse.ArgumentParser(description="Unified SO-ARM101 Automatic Pick-and-Place Pipeline (Option 4 + AnyGrasp + SmolVLM2)")
     parser.add_argument("--target", type=str, default=None, help="Object description to grab (skips interactive prompt if set)")
     parser.add_argument("--calib", type=str, default=None, help="Path to hand_eye_calibration.yaml")
+    parser.add_argument("--setup-smolvlm", action="store_true", help="Permanently download & cache SmolVLM2-500M-Video-Instruct")
+    parser.add_argument("--no-vlm", action="store_true", help="Disable SmolVLM2 Stage 0 attribute verification")
     parser.add_argument("--test-unit", action="store_true", help="Run offline kinematic unit tests")
     parser.add_argument("--benchmark", action="store_true", help="Run offline synthetic AnyGrasp pipeline benchmark")
     args = parser.parse_args()
 
+    if args.setup_smolvlm:
+        setup_smolvlm2()
+        return
     if args.test_unit:
         run_unit_tests()
         return
@@ -3255,7 +3448,7 @@ def main():
         run_benchmark()
         return
 
-    run_pick_loop(target_arg=args.target, calib_path=args.calib)
+    run_pick_loop(target_arg=args.target, calib_path=args.calib, use_vlm=not args.no_vlm)
 
 
 if __name__ == "__main__":

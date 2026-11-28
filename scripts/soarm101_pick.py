@@ -172,15 +172,31 @@ def _setup_native_display() -> bool:
                 pass
 
         try:
-            test_win = "__display_probe__"
-            cv2.namedWindow(test_win, cv2.WINDOW_AUTOSIZE)
-            cv2.imshow(test_win, np.zeros((10, 10, 3), dtype=np.uint8))
-            cv2.waitKey(1)
-            cv2.destroyWindow(test_win)
-            cv2.waitKey(1)
-            HEADLESS = False
-            print(f"🖥️  Jetson screen connected! Native live popup window enabled on DISPLAY={disp}.")
-            return True
+            # Probe realistic 848x480 multi-frame cv2.imshow in an isolated subprocess
+            # so a Docker GDK MIT-SHM BadAccess/BadValue crash never kills the main script.
+            probe_code = (
+                "import cv2, numpy as np; "
+                "cv2.namedWindow('__p__', cv2.WINDOW_AUTOSIZE); "
+                "img = np.zeros((480, 848, 3), dtype=np.uint8); "
+                "[(cv2.imshow('__p__', img), cv2.waitKey(1)) for _ in range(5)]; "
+                "cv2.destroyAllWindows(); cv2.waitKey(1)"
+            )
+            res = subprocess.run(
+                [sys.executable, "-c", probe_code],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=3.0,
+            )
+            if res.returncode == 0:
+                HEADLESS = False
+                print(f"🖥️  Jetson screen connected! Native live popup window enabled on DISPLAY={disp}.")
+                return True
+            err_txt = res.stderr.decode("utf-8", errors="ignore")
+            if "MIT-SHM" in err_txt or "Gdk-ERROR" in err_txt:
+                print(f"⚠️  GDK MIT-SHM blocked on DISPLAY={disp} (container lacks ipc: host) — switching to headless mode.")
+                print("👉 To enable the live popup window, run once outside container: docker compose down && docker compose up -d")
+                HEADLESS = True
+                return False
         except Exception:
             continue
 

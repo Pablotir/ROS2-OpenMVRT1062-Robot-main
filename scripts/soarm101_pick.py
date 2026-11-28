@@ -1084,10 +1084,10 @@ _BASE_OBJECT_NOUNS = [
 
 def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[str]]:
     """
-    Splits a complex user phrase (e.g. 'bottle with cap removed', 'crushed bottle',
-    'folded blue shirt', 'sparkly glittery cup') into:
+    Splits any user phrase (e.g. 'bottle with cap removed', 'crushed bottle',
+    'folded red towel', 'sparkly glittery mug', 'wooden block') into:
       1. base_noun: single object class for fast YOLO-World detection
-      2. checks:    list of attribute/state conditions for SmolVLM2 batch verification
+      2. checks:    list of atomic Yes/No conditions for VLM verification
     """
     desc_low = target_desc.strip().lower()
     words = [w.strip(".,!?;:'\"") for w in desc_low.split() if w.strip(".,!?;:'\"")]
@@ -1100,33 +1100,30 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[str]]:
     if base_noun is None:
         base_noun = words[-1] if words else "object"
 
-    checks = [f"Is the object a {base_noun} (even if crushed, deformed, or missing its cap)?"]
+    checks = [f"Is the main object a {base_noun}?"]
 
-    # Detect multi-word state/condition phrases first, then remaining descriptors
     if any(p in desc_low for p in ("cap removed", "no cap", "without cap", "without a cap", "cap off", "uncapped")):
-        checks.append("Is the bottle cap missing or removed (open top with NO cap screwed on)?")
+        checks.append(f"Is the {base_noun} missing its cap (open top with no lid)?")
     elif any(p in desc_low for p in ("cap on", "with cap", "with a cap", "capped")):
-        checks.append("Does the bottle have its cap screwed on?")
+        checks.append(f"Does the {base_noun} have a cap screwed on?")
 
     if any(p in desc_low for p in ("crushed", "squished", "dented", "crumpled")):
-        checks.append("Is this bottle crushed, dented, bent, or crumpled (not smooth and intact)?")
+        checks.append(f"Is the {base_noun} dented, crushed, bent, or crumpled?")
 
     if any(p in desc_low for p in ("folded", "creased")):
-        checks.append("Is the object folded?")
+        checks.append(f"Is the {base_noun} folded or creased?")
 
     if any(p in desc_low for p in ("sparkly", "glittery", "glitter", "shiny", "metallic")):
-        checks.append("Does the object look sparkly, glittery, or shiny?")
+        checks.append(f"Does the {base_noun} look sparkly, glittery, or shiny?")
 
-    # Any remaining descriptive words (colors, materials, sizes)
     handled = set(_BASE_OBJECT_NOUNS) | {
         "with", "a", "an", "the", "that", "has", "been", "is", "are", "of",
         "cap", "removed", "no", "without", "off", "on", "uncapped", "capped",
         "crushed", "squished", "dented", "crumpled", "folded", "creased",
         "sparkly", "glittery", "glitter", "shiny", "metallic", "looks", "look",
     }
-    extra_attrs = [w for w in words if w not in handled]
-    if extra_attrs:
-        checks.append(f"Does the object match these attributes: {', '.join(extra_attrs)}?")
+    for attr in [w for w in words if w not in handled]:
+        checks.append(f"Does the {base_noun} have the attribute '{attr}'?")
 
     return base_noun, checks
 
@@ -3040,7 +3037,12 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
     if target_arg and target_arg.strip():
         TARGET_DESC = target_arg.strip()
     else:
-        target_in = input(f"\n🎯 Enter object to grab (e.g. 'bottle', 'cup', 'red ball') [default '{TARGET_DESC}']: ").strip()
+        try:
+            import readline  # noqa: F401  # Enables clean backspace across long lines on Linux
+        except ImportError:
+            pass
+        print(f"\n🎯 Enter object to grab (e.g. 'bottle', 'crushed bottle', 'red ball') [default '{TARGET_DESC}']:")
+        target_in = input("   > ").strip()
         if target_in:
             TARGET_DESC = target_in
 

@@ -236,7 +236,7 @@ ARM_ID = "jetson_arm"
 TARGET_DESC        = "bottle"
 YOLO_CLASS_ID      = 39
 TARGET_CLASS_IDS   = [39]
-YOLO_CONF          = 0.35
+YOLO_CONF          = 0.20
 USE_TIER2_ANYGRASP = True
 
 # Link geometry (mm)
@@ -1124,32 +1124,50 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[str]]:
 
 
 class RejectionCache3D:
-    """Caches rejected 3D object centroids (arm base frame) so YOLO-World skips them."""
+    """
+    Caches rejected 3D object centroids (arm base frame) so YOLO-World skips them.
+    Stays permanently rejected while the object remains in place, and automatically
+    clears an entry if that 3D spot becomes empty for >= vacate_s seconds (e.g., object
+    was picked up, crushed, or swapped).
+    """
 
-    def __init__(self, radius_mm: float = 120.0, ttl_s: Optional[float] = None):
+    def __init__(self, radius_mm: float = 120.0, vacate_s: float = 1.2):
         self.radius_mm = radius_mm
-        self.ttl_s = ttl_s
-        self._entries: List[Tuple[float, float, float, float, str]] = []
-
-    def _prune(self):
-        if self.ttl_s is None:
-            return
-        now = time.time()
-        self._entries = [e for e in self._entries if (now - e[3]) <= self.ttl_s]
+        self.vacate_s = vacate_s
+        # [x, y, z, last_seen_t, reason]
+        self._entries: List[List[Any]] = []
 
     def add(self, xyz_base: Tuple[float, float, float], reason: str = "rejected"):
-        self._prune()
-        self._entries.append((xyz_base[0], xyz_base[1], xyz_base[2], time.time(), reason))
+        now = time.time()
+        for e in self._entries:
+            if math.sqrt((xyz_base[0] - e[0]) ** 2 + (xyz_base[1] - e[1]) ** 2 + (xyz_base[2] - e[2]) ** 2) <= self.radius_mm:
+                e[0], e[1], e[2], e[3], e[4] = xyz_base[0], xyz_base[1], xyz_base[2], now, reason
+                return
+        self._entries.append([xyz_base[0], xyz_base[1], xyz_base[2], now, reason])
         print(f"   🚫 Cached 3D rejection at ({xyz_base[0]:+.0f}, {xyz_base[1]:+.0f}, {xyz_base[2]:+.0f}) mm [{reason}]")
 
-    def is_rejected(self, xyz_base: Optional[Tuple[float, float, float]]) -> bool:
+    def mark_seen_or_check(self, xyz_base: Optional[Tuple[float, float, float]]) -> bool:
         if xyz_base is None:
             return False
-        self._prune()
-        for rx, ry, rz, _, _ in self._entries:
-            if math.sqrt((xyz_base[0] - rx) ** 2 + (xyz_base[1] - ry) ** 2 + (xyz_base[2] - rz) ** 2) <= self.radius_mm:
+        now = time.time()
+        for e in self._entries:
+            if math.sqrt((xyz_base[0] - e[0]) ** 2 + (xyz_base[1] - e[1]) ** 2 + (xyz_base[2] - e[2]) ** 2) <= self.radius_mm:
+                e[3] = now
                 return True
         return False
+
+    def prune_vacated(self):
+        """Remove entries that have not been seen at their 3D location for >= vacate_s."""
+        if not self._entries:
+            return
+        now = time.time()
+        kept = []
+        for e in self._entries:
+            if (now - e[3]) <= self.vacate_s:
+                kept.append(e)
+            else:
+                print(f"   ♻️  Cleared vacated 3D rejection at ({e[0]:+.0f}, {e[1]:+.0f}, {e[2]:+.0f}) mm")
+        self._entries = kept
 
 
 class SmolVLM2Verifier:
@@ -1202,11 +1220,11 @@ class SmolVLM2Verifier:
 
         from PIL import Image as PILImage
         _, checks = extract_base_object_and_checks(target_desc)
-        numbered = "\n".join(f"{i + 1}. {q}" for i, q in enumerate(checks))
+        numbered = "\n".join(f"{i + 1}: {q}" for i, q in enumerate(checks))
         prompt_text = (
-            f"Inspect this cropped object image. Answer YES or NO for each check:\n"
+            f"Look closely at the object in this image and answer ONLY YES or NO for each numbered check:\n"
             f"{numbered}\n"
-            f"Reply ONLY with a compact JSON object mapping check number to true/false, e.g. {{\"1\": true, \"2\": false}}."
+            f"Output format (exact):\n" + "\n".join(f"{i + 1}: YES or NO" for i in range(len(checks)))
         )
 
         rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
@@ -1221,25 +1239,31 @@ class SmolVLM2Verifier:
 
         t0 = time.perf_counter()
         with torch.inference_mode():
-            out_ids = self.model.generate(**inputs, max_new_tokens=48, do_sample=False)
+            out_ids = self.model.generate(**inputs, max_new_tokens=18, do_sample=False)
         gen_ids = out_ids[:, inputs["input_ids"].shape[1]:]
         raw_out = self.processor.batch_decode(gen_ids, skip_special_tokens=True)[0].strip()
         dt_ms = (time.perf_counter() - t0) * 1000.0
-        print(f"   🧠 SmolVLM2 ({dt_ms:.0f} ms): {raw_out}")
+        print(f"   🧠 SmolVLM2 ({dt_ms:.0f} ms): {raw_out.replace(chr(10), ' | ')}")
 
-        # Parse JSON booleans; fall back to keyword check if formatting varies
-        try:
-            start, end = raw_out.find("{"), raw_out.rfind("}")
-            if start != -1 and end != -1:
-                parsed = json.loads(raw_out[start:end + 1])
-                all_ok = all(bool(v) for v in parsed.values()) and len(parsed) >= len(checks)
-                return all_ok, raw_out
-        except Exception:
-            pass
+        import re
+        verdicts: Dict[int, bool] = {}
+        for line in raw_out.splitlines():
+            m = re.match(r"^\s*(\d+)\s*[:.\-)]?\s*(yes|no|true|false)", line.strip(), re.IGNORECASE)
+            if m:
+                idx = int(m.group(1))
+                verdicts[idx] = m.group(2).lower() in ("yes", "true")
 
-        low = raw_out.lower()
-        passed = ("false" not in low) and ("no" not in low.split()) and ("true" in low or "yes" in low)
-        return passed, raw_out
+        if len(verdicts) >= len(checks):
+            all_ok = all(verdicts.get(i + 1, False) for i in range(len(checks)))
+            return all_ok, raw_out
+
+        # Fallback: extract ordered yes/no tokens
+        tokens = re.findall(r"\b(yes|no|true|false)\b", raw_out.lower())
+        if len(tokens) >= len(checks):
+            all_ok = all(t in ("yes", "true") for t in tokens[:len(checks)])
+            return all_ok, raw_out
+
+        return False, raw_out
 
 
 def setup_smolvlm2():
@@ -2642,19 +2666,35 @@ def derotate_detections(raw_result, rot_type: str, orig_w: int, orig_h: int) -> 
     return DetectionResult(new_boxes, DetectionMasks(new_masks_xy) if has_masks and len(new_masks_xy) > 0 else None)
 
 
-def detect_with_rotation(model, frame: np.ndarray, conf: float = 0.35, iou: float = 0.45, target_class_ids=None):
+_ROT_CYCLE_IDX = 0
+
+
+def _enhance_low_light(frame: np.ndarray) -> np.ndarray:
+    """Boost local contrast on dark or transparent/shiny objects via LAB CLAHE."""
+    if float(np.mean(frame)) >= 95.0:
+        return frame
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+    return cv2.cvtColor(cv2.merge((clahe.apply(l_ch), a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
+
+def detect_with_rotation(model, frame: np.ndarray, conf: float = 0.20, iou: float = 0.45,
+                         target_class_ids=None, cycle_one_rotation: bool = False):
+    global _ROT_CYCLE_IDX
     if model is None or frame is None or frame.size == 0:
         return [DetectionResult([])]
 
+    proc_frame = _enhance_low_light(frame)
     ctx = torch.inference_mode() if torch is not None else contextlib.nullcontext()
     with ctx:
-        results = model(frame, verbose=False, conf=conf, iou=iou)
+        results = model(proc_frame, verbose=False, conf=conf, iou=iou)
 
     if results and len(results) > 0 and results[0].boxes is not None and len(results[0].boxes) > 0:
         if target_class_ids is None or any(int(b.cls[0].item()) in target_class_ids for b in results[0].boxes):
             return results
 
-    orig_h, orig_w = frame.shape[:2]
+    orig_h, orig_w = proc_frame.shape[:2]
     rotations = [
         ("rot90_cw", lambda img: cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)),
         ("rot90_ccw", lambda img: cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)),
@@ -2662,9 +2702,15 @@ def detect_with_rotation(model, frame: np.ndarray, conf: float = 0.35, iou: floa
         ("rot45", lambda img: cv2.warpAffine(img, cv2.getRotationMatrix2D((orig_w / 2.0, orig_h / 2.0), 45.0, 1.0), (orig_w, orig_h))),
         ("rot_neg45", lambda img: cv2.warpAffine(img, cv2.getRotationMatrix2D((orig_w / 2.0, orig_h / 2.0), -45.0, 1.0), (orig_w, orig_h))),
     ]
-    for rot_name, rot_fn in rotations:
+    if cycle_one_rotation:
+        to_try = [rotations[_ROT_CYCLE_IDX % len(rotations)]]
+        _ROT_CYCLE_IDX += 1
+    else:
+        to_try = rotations
+
+    for rot_name, rot_fn in to_try:
         with ctx:
-            res_rot = model(rot_fn(frame), verbose=False, conf=conf, iou=iou)
+            res_rot = model(rot_fn(proc_frame), verbose=False, conf=conf, iou=iou)
         if res_rot and len(res_rot) > 0 and res_rot[0].boxes is not None and len(res_rot[0].boxes) > 0:
             if target_class_ids is None or any(int(b.cls[0].item()) in target_class_ids for b in res_rot[0].boxes):
                 return [derotate_detections(res_rot[0], rot_name, orig_w, orig_h)]
@@ -2783,7 +2829,7 @@ def align_arm(robot, cap: RealSenseStream, model, tracker: ObjectTracker,
         h, w = color.shape[:2]
         frame_cx, frame_cy = (w // 2) + ALIGN_PAN_OFFSET, h // 2
 
-        results = detect_with_rotation(model, color, conf=YOLO_CONF, iou=0.45, target_class_ids=TARGET_CLASS_IDS)
+        results = detect_with_rotation(model, color, conf=YOLO_CONF, iou=0.45, target_class_ids=TARGET_CLASS_IDS, cycle_one_rotation=True)
         found, center, _, src = tracker.detect(color, results, TARGET_CLASS_IDS)
 
         display = color.copy()
@@ -2979,7 +3025,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
         VOCAB_SYNONYMS = {
             "phone": ["cell phone", "smartphone", "phone", "mobile phone"],
             "smartphone": ["cell phone", "smartphone", "phone", "mobile phone"],
-            "bottle": ["bottle", "water bottle", "flask"],
+            "bottle": ["bottle", "water bottle", "plastic bottle", "crushed bottle", "flask"],
             "cup": ["cup", "mug", "coffee mug"],
             "mug": ["mug", "cup", "coffee mug"],
             "can": ["can", "aluminum can", "soda can", "tin"],
@@ -3062,7 +3108,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
     STATE = "SEARCHING"
     sweep_dir = 1.0
     sweep_pan = START_POS["shoulder_pan.pos"]
-    rejection_cache = RejectionCache3D(radius_mm=120.0, ttl_s=None)
+    rejection_cache = RejectionCache3D(radius_mm=120.0, vacate_s=1.2)
     _arm_is_stowed = [False]
 
     def _emergency_stow():
@@ -3127,7 +3173,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                 continue
             last_yolo_t = time.time()
 
-            results = detect_with_rotation(model, color, conf=YOLO_CONF, iou=0.45, target_class_ids=TARGET_CLASS_IDS)
+            results = detect_with_rotation(model, color, conf=YOLO_CONF, iou=0.45, target_class_ids=TARGET_CLASS_IDS, cycle_one_rotation=True)
             target_box, target_box_idx = None, -1
 
             for i, box in enumerate(results[0].boxes):
@@ -3152,7 +3198,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                         continue
 
                     cand_base_xyz = depth_to_arm_target(depth_sample, robot, penetration_mm=0.0, verbose=False)
-                    if rejection_cache.is_rejected(cand_base_xyz):
+                    if rejection_cache.mark_seen_or_check(cand_base_xyz):
                         cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 128, 255), 2)
                         cv2.putText(display, "REJECTED (3D CACHED)", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 128, 255), 2)
                         continue
@@ -3161,6 +3207,8 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                     cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 255, 0), 2)
                     cv2.putText(display, f"YOLO: {TARGET_DESC}", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
                     break
+
+            rejection_cache.prune_vacated()
 
             if target_box is None:
                 if STATE == "SEARCHING" and SWEEP_ON_SEARCH:

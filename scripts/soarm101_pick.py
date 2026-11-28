@@ -250,7 +250,7 @@ PAN_ZERO_OFFSET_DEG       = -4.6
 PAN_MIN_DEG               = -113.8
 PAN_MAX_DEG               =  113.8
 LIFT_MIN_DEG              = -110.0
-LIFT_MAX_DEG              =  150.0   # Used by VectorizedSO101GraspSolver
+LIFT_MAX_DEG              =  112.0   # Prevents over-extended downward plunge past table
 ELBOW_MIN_DEG             = -120.0
 ELBOW_MAX_DEG             =  90.0
 WRIST_FLEX_MIN_DEG        = -135.0
@@ -1212,14 +1212,10 @@ class SmolVLM2Verifier:
                 ip = self.processor.image_processor
                 if hasattr(ip, "do_image_splitting"):
                     ip.do_image_splitting = False
-                if hasattr(ip, "size") and isinstance(ip.size, dict) and "longest_edge" in ip.size:
-                    ip.size["longest_edge"] = 384
-                if hasattr(ip, "max_image_size") and isinstance(ip.max_image_size, dict) and "longest_edge" in ip.max_image_size:
-                    ip.max_image_size["longest_edge"] = 384
             self.model = _VLMAutoModel.from_pretrained(self.model_id, torch_dtype=self.dtype).to(self.device)
             self.model.eval()
             # Warmup single inference before arm connect
-            dummy_crop = np.zeros((128, 128, 3), dtype=np.uint8)
+            dummy_crop = np.zeros((256, 256, 3), dtype=np.uint8)
             self.verify(dummy_crop, "bottle", log_shape=True)
             print("   ✅ SmolVLM2-500M ready & warmed up (do_image_splitting=False)")
             return True
@@ -1243,17 +1239,14 @@ class SmolVLM2Verifier:
 
         proc_crop = _enhance_low_light(crop_bgr)
         ch, cw = proc_crop.shape[:2]
-        if max(ch, cw) > 384:
-            s = 384.0 / float(max(ch, cw))
+        if max(ch, cw) > 512:
+            s = 512.0 / float(max(ch, cw))
             proc_crop = cv2.resize(proc_crop, (max(32, int(cw * s)), max(32, int(ch * s))), interpolation=cv2.INTER_AREA)
         rgb = cv2.cvtColor(proc_crop, cv2.COLOR_BGR2RGB)
         pil_img = PILImage.fromarray(rgb)
         messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]}]
         prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True)
-        try:
-            raw_inputs = self.processor(text=prompt, images=[pil_img], do_image_splitting=False, return_tensors="pt")
-        except TypeError:
-            raw_inputs = self.processor(text=prompt, images=[pil_img], return_tensors="pt")
+        raw_inputs = self.processor(text=prompt, images=[pil_img], return_tensors="pt")
         inputs = {
             k: (v.to(self.device, dtype=self.dtype) if torch.is_floating_point(v) else v.to(self.device))
             for k, v in raw_inputs.items()
@@ -1977,9 +1970,9 @@ class VectorizedSO101GraspSolver:
         y_thickness = T_wrist_targets[:, :3, 1]
         w_val = widths if widths is not None else 40.0
         lowest_finger_z = zw + 15.0 * z_proj_hat[:, 2] - 0.5 * w_val * np.abs(x_closing[:, 2]) - 8.0 * np.abs(y_thickness[:, 2])
-        margin = -25.0 if is_flat_lying else self.table_z_margin_mm
-        hub_clearance = (zw >= (Z_table + 10.0)) if is_flat_lying else True
-        table_clearance_mask = (lowest_finger_z >= (Z_table + margin)) & hub_clearance
+        margin = -5.0 if is_flat_lying else self.table_z_margin_mm
+        hub_clearance = (zw >= max(Z_FLOOR_LIMIT + 15.0, Z_table + 10.0)) if is_flat_lying else (zw >= Z_FLOOR_LIMIT)
+        table_clearance_mask = (lowest_finger_z >= max(Z_FLOOR_LIMIT, Z_table + margin)) & hub_clearance
 
         valid_mask = (
             reach_mask

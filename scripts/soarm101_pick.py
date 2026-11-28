@@ -1126,12 +1126,14 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[str]]:
 class RejectionCache3D:
     """Caches rejected 3D object centroids (arm base frame) so YOLO-World skips them."""
 
-    def __init__(self, radius_mm: float = 120.0, ttl_s: float = 30.0):
+    def __init__(self, radius_mm: float = 120.0, ttl_s: Optional[float] = None):
         self.radius_mm = radius_mm
         self.ttl_s = ttl_s
         self._entries: List[Tuple[float, float, float, float, str]] = []
 
     def _prune(self):
+        if self.ttl_s is None:
+            return
         now = time.time()
         self._entries = [e for e in self._entries if (now - e[3]) <= self.ttl_s]
 
@@ -1161,6 +1163,7 @@ class SmolVLM2Verifier:
         self.processor = None
         self.model = None
         self.device = "cuda" if (torch is not None and torch.cuda.is_available()) else "cpu"
+        self.dtype = torch.float16 if (torch is not None and self.device == "cuda") else (torch.float32 if torch is not None else None)
 
     def load(self) -> bool:
         if self.model is not None:
@@ -1181,10 +1184,12 @@ class SmolVLM2Verifier:
             self.processor = AutoProcessor.from_pretrained(self.model_id)
             if hasattr(self.processor, "image_processor") and hasattr(self.processor.image_processor, "do_image_splitting"):
                 self.processor.image_processor.do_image_splitting = False
-            dtype = torch.float16 if self.device == "cuda" else torch.float32
-            self.model = _VLMAutoModel.from_pretrained(self.model_id, torch_dtype=dtype).to(self.device)
+            self.model = _VLMAutoModel.from_pretrained(self.model_id, torch_dtype=self.dtype).to(self.device)
             self.model.eval()
-            print("   ✅ SmolVLM2-500M ready (do_image_splitting=False)")
+            # Warmup single inference before arm connect
+            dummy_crop = np.zeros((128, 128, 3), dtype=np.uint8)
+            self.verify(dummy_crop, "bottle")
+            print("   ✅ SmolVLM2-500M ready & warmed up (do_image_splitting=False)")
             return True
         except Exception as e:
             print(f"   ⚠️  SmolVLM2 load failed ({e}) — running without VLM gate")
@@ -1208,7 +1213,11 @@ class SmolVLM2Verifier:
         pil_img = PILImage.fromarray(rgb)
         messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]}]
         prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True)
-        inputs = self.processor(text=prompt, images=[pil_img], return_tensors="pt").to(self.device)
+        raw_inputs = self.processor(text=prompt, images=[pil_img], return_tensors="pt")
+        inputs = {
+            k: (v.to(self.device, dtype=self.dtype) if torch.is_floating_point(v) else v.to(self.device))
+            for k, v in raw_inputs.items()
+        }
 
         t0 = time.perf_counter()
         with torch.inference_mode():
@@ -3053,7 +3062,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
     STATE = "SEARCHING"
     sweep_dir = 1.0
     sweep_pan = START_POS["shoulder_pan.pos"]
-    rejection_cache = RejectionCache3D(radius_mm=120.0, ttl_s=30.0)
+    rejection_cache = RejectionCache3D(radius_mm=120.0, ttl_s=None)
     _arm_is_stowed = [False]
 
     def _emergency_stow():

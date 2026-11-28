@@ -128,9 +128,11 @@ logger = logging.getLogger("SOARM101Pick")
 # ═══════════════════════════════════════════════════════════════════════════════
 os.environ.setdefault("QT_X11_NO_MITSHM", "1")
 os.environ.setdefault("OPENCV_UI_USE_MSMF", "0")
+os.environ.setdefault("NO_AT_BRIDGE", "1")
 
 HEADLESS = False
 _windows_created = set()
+_last_show_t = 0.0
 
 
 def _setup_native_display() -> bool:
@@ -196,16 +198,18 @@ def _init_display_mode() -> None:
 
 
 def _show_frame(name: str, img: np.ndarray) -> None:
-    global HEADLESS
-    if HEADLESS:
+    global HEADLESS, _last_show_t
+    if HEADLESS or img is None or img.size == 0:
         return
+    now = time.time()
+    if (now - _last_show_t) < 0.066:  # Cap X11 redraws to ~15 Hz to reduce GDK/SHM pressure
+        return
+    _last_show_t = now
     try:
         if name not in _windows_created:
-            cv2.namedWindow(name, cv2.WINDOW_NORMAL)
-            h, w = img.shape[:2]
-            cv2.resizeWindow(name, min(w, 1280), min(h, 720))
+            cv2.namedWindow(name, cv2.WINDOW_AUTOSIZE)
             _windows_created.add(name)
-        cv2.imshow(name, img)
+        cv2.imshow(name, np.ascontiguousarray(img, dtype=np.uint8))
         cv2.waitKey(1)
     except Exception as e:
         print(f"⚠️  Window display error: {e}")
@@ -3043,10 +3047,13 @@ def run_benchmark():
 # ═══════════════════════════════════════════════════════════════════════════════
 # Automatic Option 4 Pick-and-Place Loop
 # ═══════════════════════════════════════════════════════════════════════════════
-def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = None, use_vlm: bool = True):
-    global T_CAM_WRIST, TARGET_DESC, YOLO_CLASS_ID, TARGET_CLASS_IDS, _VLM_VERIFIER
+def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = None, use_vlm: bool = True, headless: bool = False):
+    global T_CAM_WRIST, TARGET_DESC, YOLO_CLASS_ID, TARGET_CLASS_IDS, _VLM_VERIFIER, HEADLESS
 
-    _init_display_mode()
+    if headless:
+        HEADLESS = True
+    else:
+        _init_display_mode()
     print("🚀 Initialising SO-ARM101 RealSense D405 + AnyGrasp Pick-and-Place Pipeline...")
 
     T_CAM_WRIST = load_hand_eye_calibration(calib_path, strict=False)
@@ -3584,6 +3591,7 @@ def main():
     parser.add_argument("--calib", type=str, default=None, help="Path to hand_eye_calibration.yaml")
     parser.add_argument("--setup-smolvlm", action="store_true", help="Permanently download & cache SmolVLM2-500M-Video-Instruct")
     parser.add_argument("--no-vlm", action="store_true", help="Disable SmolVLM2 Stage 0 attribute verification")
+    parser.add_argument("--headless", action="store_true", help="Disable OpenCV X11 window display (avoids Docker MIT-SHM)")
     parser.add_argument("--test-unit", action="store_true", help="Run offline kinematic unit tests")
     parser.add_argument("--benchmark", action="store_true", help="Run offline synthetic AnyGrasp pipeline benchmark")
     args = parser.parse_args()
@@ -3598,7 +3606,7 @@ def main():
         run_benchmark()
         return
 
-    run_pick_loop(target_arg=args.target, calib_path=args.calib, use_vlm=not args.no_vlm)
+    run_pick_loop(target_arg=args.target, calib_path=args.calib, use_vlm=not args.no_vlm, headless=args.headless)
 
 
 if __name__ == "__main__":

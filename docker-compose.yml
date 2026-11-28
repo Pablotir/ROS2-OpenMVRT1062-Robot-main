@@ -25,6 +25,7 @@ services:
     image: jetson_bot_custom:latest
     container_name: jetson_bot_vila
     network_mode: "host"
+    ipc: host
     privileged: true
     runtime: nvidia
     stdin_open: true

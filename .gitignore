@@ -20,6 +20,11 @@ maps/*.yaml
 # Docker
 .env
 
+# Legacy VILA example files (kept locally for reference, excluded from git)
+setup_vila.sh
+src/jetson_bot_slam/config/vila_params.yaml
+src/jetson_bot_slam/jetson_bot_slam/vila_scene_labeller_node.py
+
 # OS
 .DS_Store
 Thumbs.db

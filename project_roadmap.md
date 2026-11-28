@@ -1,12 +1,9 @@
-# 🤖 VILA AI Semantic Mapping & Navigation Roadmap
+# 🤖 Edge-AI Semantic Mapping & Open-Vocabulary Mobile Manipulation (OVMM) Roadmap
 
 ## 🎯 The End Goal
-To build a fully autonomous indoor robot that intelligently maps your apartment using 2D LiDAR (SLAM Toolbox) in the foreground while simultaneously capturing images in the background. These images are fed into the **VILA 2.7B LLM/VLM**, which classifies the semantic meaning of the area (e.g., "Bedroom", "Kitchen", "Hallway"). 
+To build a fully autonomous indoor mobile manipulator that intelligently maps an apartment using 2D LiDAR (SLAM Toolbox) and quadrature mecanum odometry while simultaneously capturing camera frames. These frames are processed on-device by **Gemma 3 4B** (`ai_navigator.py` via Ollama) and a topological `SceneGraphDB` to classify rooms (e.g., "Bedroom", "Kitchen", "Hallway") and annotate the 2D map.
 
-By aggregating image classifications while the robot traces specific rooms, the robot annotates the 2D map with semantic labels.
-Ultimately, this allows you to drop the robot anywhere in the apartment and issue high-level semantic commands like **"Go to the Bedroom"**, prompting the Nav2 stack to plan a path from its current location to the centroid of the nearest annotated "Bedroom" region.
-
-The final evolution of this robot includes a **SO-ARM101 robotic arm** for pick-and-place tasks, triggered by semantic navigation — the robot finds a target room, navigates to it, and uses the arm to interact with objects in the environment.
+Ultimately, you can drop the robot anywhere and issue high-level semantic commands like **"Grab the blue bottle in the kitchen"**, prompting the 5-layer OVMM supervisor (`ovmm_supervisor_node.py`) to route via Nav2 to the target room, dock at a `0.40 m` standoff, verify the object with **YOLO-World + Mini-VLM batch attribute gating**, and execute a zero-shot 3D grasp with the **SO-ARM101 robotic arm**.
 
 ---
 
@@ -81,12 +78,13 @@ All power systems (Jetson, RoboClaws/NiMH, SO-ARM101 LiPo) must share a **common
 
 ---
 
-### Phase 3: AI Scene Labelling Integration
-*Linking the physical space to semantic understanding using the camera and VILA.*
-- [ ] **Enable Camera Stream**: Activate the `use_camera:=true` flag in the launch file to start publishing frames from the USB camera.
-- [ ] **VILA Labeller Service**: Start the `vila_scene_labeller` node.
-- [ ] **State-Triggered Inference**: Modify the exploration State Machine to trigger VILA *only* when the robot is in `STATE_ROOM_PERIMETER`. Suppress it in hallways to save GPU.
-- [ ] **Location Tagging & Consensus**: As the robot traces the room perimeter, collect 4-5 labels (N, S, E, W). Once it leaves the room, run a consensus (e.g. 4 'Bedroom' tags) to officially mark that map zone as "Bedroom" and drop an [X,Y] pin.
+### Phase 3: AI Scene Labelling & Topological Scene Graph Integration
+*Linking the physical space to semantic understanding using the camera and Gemma 3 4B (Ollama).*
+- [x] **Enable Camera Stream**: `usb_camera_node` publishing frames for scene labelling.
+- [x] **Gemma 3 4B Labeller Service**: `ai_navigator.py` querying `gemma3:4b` via Ollama (`160×120` downsampled frames).
+- [x] **Topological Scene Graph (`SceneGraphDB`)**: `topological_scene_graph_node.py` partitioning `/map` into rooms/doorways and persisting centroids in SQLite.
+- [ ] **State-Triggered Inference**: Modify the exploration State Machine to trigger scene labelling *only* when the robot is in `STATE_ROOM_PERIMETER`. Suppress it in hallways to save GPU.
+- [ ] **Location Tagging & Consensus**: As the robot traces the room perimeter, collect 4-5 labels (N, S, E, W). Once it leaves the room, run a consensus to officially mark that map zone and drop an `[X, Y]` pin.
 
 ---
 
@@ -98,19 +96,17 @@ All power systems (Jetson, RoboClaws/NiMH, SO-ARM101 LiPo) must share a **common
 
 ---
 
-### Phase 5: SO-ARM101 Pick & Place Integration
-*Extending the robot's capability from pure navigation to physical object interaction.*
+### ✅ Phase 5: SO-ARM101 Grasping & 3D WebGL Simulator (Completed)
+*Zero-shot 3D grasping pipeline and CAD-accurate simulation validated.*
+- [x] **3-Stage Zero-Shot Grasp Pipeline (`soarm101_anygrasp_pipeline.py`)**: YOLOv11-seg masking + RANSAC table plane fit + Contact-GraspNet 6-DoF synthesis + vectorized 5-DoF analytical IK & asymmetric pincer solver (`< 1500 ms` budget).
+- [x] **Eye-in-Hand Calibration**: Daniilidis calibration (`19` poses) + gravity droop compensation + tabletop clearance guards.
+- [x] **3D WebGL CAD Simulator (`simulate_arm_gui.py`)**: Three.js workbench with LeRobot STL meshes, V-HACD convex collision hulls, `SLSQP` URDF IK (`< 8 ms`), and real-time `POST /api/plan_grasp` integration.
 
-**Hardware:**
-- SO-ARM101 6-DOF robotic arm (currently under construction)
-- Dedicated LiPo battery pack powering the arm independently
-- Servo motor controller connected to Jetson via USB (`/dev/arm_controller`)
-- Common ground shared with Jetson via 40-pin GPIO header GND pin
+---
 
-**Software Goals:**
-- [ ] Obtain and fill in `SERIAL_ARM` in `setup_udev_rules.sh` once arm controller is connected.
-- [ ] Write ROS2 arm controller node interfacing with `/dev/arm_controller`.
-- [ ] Define a standard set of **pick** and **place** action primitives (pre-grasp, grasp, lift, release).
-- [ ] Integrate arm actions with semantic navigation: robot navigates to target room, then triggers arm action.
-- [ ] **Object detection integration**: Use USB camera + VILA or a lightweight detection model to identify graspable objects and compute target grasp poses.
-- [ ] Implement safety constraints (joint limits, collision checking, workspace boundaries).
+### 🎯 Phase 5.5 (Present Goal — Next Up): Mini-VLM Batch Attribute Gate & 3D-Space Rejection Cache
+*Adding fast, single-pass semantic attribute verification between YOLO-World detection and grasp computation.*
+- [ ] **Layered Detection → Verification Pipeline**: Keep **YOLO-World v2** (`yolov8s-worldv2.pt`) for fast base-object detection, then pass the **last confirmed detection crop** to a lightweight **Mini-VLM** before grasp computation.
+- [ ] **Single-Pass Batched Attribute Check**: Prompt the Mini-VLM once to verify **every requested attribute word** (e.g., color, size, material, state, object type) in a checklist/JSON pass, staying within the real-time grasp budget.
+- [ ] **3D-Space Rejection Cache**: When the Mini-VLM rejects an object (missing any required attribute), deproject its depth centroid to **3D coordinates `(X, Y, Z)` in base/map space** and cache it in a spatial exclusion list so YOLO-World ignores that physical object instead of looping on it.
+- [ ] **Full OVMM Integration**: Connect `ovmm_supervisor_node.py` (Nav2 + `0.40 m` docking) with the verified Mini-VLM + AnyGrasp pick-and-place pipeline.

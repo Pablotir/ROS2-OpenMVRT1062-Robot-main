@@ -1520,11 +1520,10 @@ class SemanticConfirmationGate:
             obj_com = np.mean(P_obj_base, axis=0)
             z_table = float((-best_d - best_normal[0] * obj_com[0] - best_normal[1] * obj_com[1]) / (best_normal[2] + 1e-6))
 
-        z_obj_min = float(np.min(P_obj_base[:, 2]))
+        z_obj_min = float(np.percentile(P_obj_base[:, 2], 5))
         if z_table > (z_obj_min - 2.0):
             z_table = z_obj_min - 5.0
-        if z_table > -160.0 or z_table < -320.0:
-            z_table = min(z_obj_min - 5.0, -220.0)
+        z_table = float(np.clip(z_table, -212.0, -150.0))
         return z_table, best_normal
 
 

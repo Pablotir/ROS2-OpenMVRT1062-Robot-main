@@ -1264,7 +1264,7 @@ class SmolVLM2Verifier:
                 "role": "user",
                 "content": [
                     {"type": "image"},
-                    {"type": "text", "text": f"Look closely at the object in this image. {q} Answer with Yes or No."}
+                    {"type": "text", "text": f"Ignore any white robotic gripper in the foreground. Look closely at the target object. {q} Answer with Yes or No."}
                 ],
             }]
             prompts.append(self.processor.apply_chat_template(messages, add_generation_prompt=True))
@@ -1295,7 +1295,9 @@ class SmolVLM2Verifier:
             no_l = torch.max(last_logits[i, self._no_ids]).item()
             probs = torch.softmax(torch.tensor([yes_l, no_l]), dim=0)
             p_yes = float(probs[0].item())
-            ok = p_yes >= 0.50
+            # Check 1 (base object) already passed YOLO-World; use 0.40 so gripper occlusion doesn't falsely reject
+            thresh = 0.40 if i == 0 else 0.50
+            ok = p_yes >= thresh
             verdicts.append(ok)
             parts.append(f"{i + 1}:{'YES' if ok else 'NO'} {p_yes * 100:.0f}%")
 
@@ -3341,7 +3343,8 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                 rej_cam = cap.get_xyz((x1 + x2) // 2, (y1 + y2) // 2, search_w=20, search_h=20)
                 if rej_cam is not None:
                     rej_base = depth_to_arm_target(rej_cam, robot, penetration_mm=0.0, verbose=False)
-                    if rej_base is not None:
+                    # Only cache objects resting in the tabletop zone (avoid caching mid-air gripper horn/hand at Z > -110mm)
+                    if rej_base is not None and rej_base[2] <= -110.0:
                         rejection_cache.add(rej_base, reason=TARGET_DESC)
                 STATE = "SEARCHING"
                 time.sleep(0.2)
@@ -3543,6 +3546,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
 
             print("🔄 Back to search position...")
             smooth_move(robot, START_POS, step_size=2.0, step_delay=0.03)
+            time.sleep(0.5)
             STATE = "SEARCHING"
             print("\n🔍 Search loop resumed\n")
 

@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
 """
+===============================================================================
+STATUS: VERIFIED WORKING GRASP VERSION ("working grasp") — DO NOT TOUCH
+Baseline verified on Jetson Orin + SO-ARM101 + RealSense D405 for both:
+  • Standing upright bottles (Tier 2 Contact-GraspNet + 15–18mm lateral offset)
+  • Lying flat / tilted bottles (Tier 2 3D PCA fallback + positive roll branch)
+===============================================================================
 arm_picker.py — YOLO-World + Moondream + RealSense D405 + IK Pick-and-Place
 State machine: SEARCHING → VERIFYING → ALIGNING → GRABBING → RETURNING
 

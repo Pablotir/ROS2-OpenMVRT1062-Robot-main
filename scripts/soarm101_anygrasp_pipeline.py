@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """
+===============================================================================
+STATUS: VERIFIED WORKING GRASP VERSION ("working grasp") — DO NOT TOUCH
+Baseline verified on Jetson Orin + SO-ARM101 + RealSense D405.
+===============================================================================
 soarm101_anygrasp_pipeline.py - Sub-3-Second Zero-Shot 3D Grasp Synthesis & 5-DoF Kinematic Projection Pipeline
 Hardware Target: NVIDIA Jetson Orin + 5-DoF SO-ARM101 (SO-100) + Wrist-Mounted Intel RealSense D405
 

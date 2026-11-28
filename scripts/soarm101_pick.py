@@ -1205,21 +1205,35 @@ class SmolVLM2Verifier:
                 from transformers import AutoModelForVision2Seq as _VLMAutoModel
             print(f"🧠 Loading {self.model_id} ({self.device})...")
             self.processor = AutoProcessor.from_pretrained(self.model_id)
+            if hasattr(self.processor, "tokenizer"):
+                self.processor.tokenizer.padding_side = "left"
             if hasattr(self.processor, "image_processor"):
                 ip = self.processor.image_processor
                 if hasattr(ip, "do_image_splitting"):
                     ip.do_image_splitting = False
             self.model = _VLMAutoModel.from_pretrained(self.model_id, torch_dtype=self.dtype).to(self.device)
             self.model.eval()
+            self._yes_ids = self._collect_token_ids(["Yes", "yes", "YES"])
+            self._no_ids = self._collect_token_ids(["No", "no", "NO"])
             # Warmup single inference before arm connect
             dummy_crop = np.zeros((256, 256, 3), dtype=np.uint8)
             self.verify(dummy_crop, "bottle", log_shape=True)
-            print("   ✅ SmolVLM2-500M ready & warmed up (do_image_splitting=False)")
+            print("   ✅ SmolVLM2-500M ready & warmed up (batched Yes/No logit gate)")
             return True
         except Exception as e:
             print(f"   ⚠️  SmolVLM2 load failed ({e}) — running without VLM gate")
             self.model = None
             return False
+
+    def _collect_token_ids(self, words: List[str]) -> List[int]:
+        ids = []
+        tok = self.processor.tokenizer
+        for w in words:
+            for variant in (w, " " + w):
+                enc = tok.encode(variant, add_special_tokens=False)
+                if len(enc) == 1 and enc[0] not in ids:
+                    ids.append(enc[0])
+        return ids
 
     def verify(self, crop_bgr: np.ndarray, target_desc: str, log_shape: bool = False) -> Tuple[bool, str]:
         if self.model is None or self.processor is None:
@@ -1227,12 +1241,6 @@ class SmolVLM2Verifier:
 
         from PIL import Image as PILImage
         _, checks = extract_base_object_and_checks(target_desc)
-        numbered = "\n".join(f"{i + 1}) {q}" for i, q in enumerate(checks))
-        prompt_text = (
-            f"Inspect this object carefully:\n"
-            f"{numbered}\n"
-            f"Reply ONLY with check numbers and Y or N (e.g. 1:Y 2:N)."
-        )
 
         proc_crop = _enhance_low_light(crop_bgr)
         ch, cw = proc_crop.shape[:2]
@@ -1241,9 +1249,24 @@ class SmolVLM2Verifier:
             proc_crop = cv2.resize(proc_crop, (max(32, int(cw * s)), max(32, int(ch * s))), interpolation=cv2.INTER_AREA)
         rgb = cv2.cvtColor(proc_crop, cv2.COLOR_BGR2RGB)
         pil_img = PILImage.fromarray(rgb)
-        messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]}]
-        prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True)
-        raw_inputs = self.processor(text=prompt, images=[pil_img], return_tensors="pt")
+
+        prompts = []
+        for q in checks:
+            messages = [{
+                "role": "user",
+                "content": [
+                    {"type": "image"},
+                    {"type": "text", "text": f"Look closely at the object in this image. {q} Answer with Yes or No."}
+                ],
+            }]
+            prompts.append(self.processor.apply_chat_template(messages, add_generation_prompt=True))
+
+        raw_inputs = self.processor(
+            text=prompts,
+            images=[[pil_img] for _ in checks],
+            padding=True,
+            return_tensors="pt",
+        )
         inputs = {
             k: (v.to(self.device, dtype=self.dtype) if torch.is_floating_point(v) else v.to(self.device))
             for k, v in raw_inputs.items()
@@ -1253,30 +1276,24 @@ class SmolVLM2Verifier:
 
         t0 = time.perf_counter()
         with torch.inference_mode():
-            out_ids = self.model.generate(**inputs, max_new_tokens=10, do_sample=False)
-        gen_ids = out_ids[:, inputs["input_ids"].shape[1]:]
-        raw_out = self.processor.batch_decode(gen_ids, skip_special_tokens=True)[0].strip()
+            outputs = self.model(**inputs)
+        last_logits = outputs.logits[:, -1, :].float()  # (B, vocab)
         dt_ms = (time.perf_counter() - t0) * 1000.0
 
-        import re
-        verdicts: Dict[int, bool] = {}
-        for m in re.finditer(r"(\d+)\s*[:.\-)]?\s*(yes|no|true|false|y|n)\b", raw_out, re.IGNORECASE):
-            verdicts[int(m.group(1))] = m.group(2).lower() in ("yes", "true", "y")
+        verdicts = []
+        parts = []
+        for i in range(len(checks)):
+            yes_l = torch.max(last_logits[i, self._yes_ids]).item()
+            no_l = torch.max(last_logits[i, self._no_ids]).item()
+            probs = torch.softmax(torch.tensor([yes_l, no_l]), dim=0)
+            p_yes = float(probs[0].item())
+            ok = p_yes >= 0.50
+            verdicts.append(ok)
+            parts.append(f"{i + 1}:{'YES' if ok else 'NO'} {p_yes * 100:.0f}%")
 
-        if len(verdicts) < len(checks):
-            tokens = re.findall(r"\b(yes|no|true|false|y|n)\b", raw_out.lower())
-            for idx, tok in enumerate(tokens[:len(checks)]):
-                verdicts.setdefault(idx + 1, tok in ("yes", "true", "y"))
-
-        summary = " | ".join(
-            f"{i + 1}:{'YES' if verdicts.get(i + 1) else ('NO' if (i + 1) in verdicts else '?')}"
-            for i in range(len(checks))
-        )
-        print(f"   🧠 SmolVLM2 ({dt_ms:.0f} ms): [{summary}] (raw='{raw_out.replace(chr(10), ' ')}')")
-
-        if len(verdicts) >= len(checks):
-            return all(verdicts.get(i + 1, False) for i in range(len(checks))), raw_out
-        return False, raw_out
+        summary = " | ".join(parts)
+        print(f"   🧠 SmolVLM2 ({dt_ms:.0f} ms): [{summary}]")
+        return all(verdicts), summary
 
 
 def setup_smolvlm2():

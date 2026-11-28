@@ -95,6 +95,14 @@ try:
 except Exception:
     pass
 
+# ── Native Jetson Monitor Display Setup ───────────────────────────────────────
+# Disable MIT-SHM shared memory X extension BEFORE importing cv2 — prevents Docker GDK BadAccess/BadValue crashes
+os.environ.setdefault("QT_X11_NO_MITSHM", "1")
+os.environ.setdefault("_X11_NO_MITSHM", "1")
+os.environ.setdefault("GDK_SYNCHRONIZE", "1")
+os.environ.setdefault("OPENCV_UI_USE_MSMF", "0")
+os.environ.setdefault("NO_AT_BRIDGE", "1")
+
 import cv2
 import yaml
 import numpy as np
@@ -122,13 +130,6 @@ except (ImportError, ModuleNotFoundError):
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("SOARM101Pick")
 
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# Native Jetson Monitor Display Setup
-# ═══════════════════════════════════════════════════════════════════════════════
-os.environ.setdefault("QT_X11_NO_MITSHM", "1")
-os.environ.setdefault("OPENCV_UI_USE_MSMF", "0")
-os.environ.setdefault("NO_AT_BRIDGE", "1")
 
 HEADLESS = False
 _windows_created = set()
@@ -175,7 +176,15 @@ def _setup_native_display() -> bool:
             # Probe realistic 848x480 multi-frame cv2.imshow in an isolated subprocess
             # so a Docker GDK MIT-SHM BadAccess/BadValue crash never kills the main script.
             probe_code = (
-                "import cv2, numpy as np; "
+                "# ── Native Jetson Monitor Display Setup ───────────────────────────────────────
+# Disable MIT-SHM shared memory X extension BEFORE importing cv2 — prevents Docker GDK BadAccess/BadValue crashes
+os.environ.setdefault("QT_X11_NO_MITSHM", "1")
+os.environ.setdefault("_X11_NO_MITSHM", "1")
+os.environ.setdefault("GDK_SYNCHRONIZE", "1")
+os.environ.setdefault("OPENCV_UI_USE_MSMF", "0")
+os.environ.setdefault("NO_AT_BRIDGE", "1")
+
+import cv2, numpy as np; "
                 "cv2.namedWindow('__p__', cv2.WINDOW_AUTOSIZE); "
                 "img = np.zeros((480, 848, 3), dtype=np.uint8); "
                 "[(cv2.imshow('__p__', img), cv2.waitKey(1)) for _ in range(5)]; "

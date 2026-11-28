@@ -236,7 +236,7 @@ ARM_ID = "jetson_arm"
 TARGET_DESC        = "bottle"
 YOLO_CLASS_ID      = 39
 TARGET_CLASS_IDS   = [39]
-YOLO_CONF          = 0.20
+YOLO_CONF          = 0.15
 USE_TIER2_ANYGRASP = True
 
 # Link geometry (mm)
@@ -1208,13 +1208,19 @@ class SmolVLM2Verifier:
                 from transformers import AutoModelForVision2Seq as _VLMAutoModel
             print(f"🧠 Loading {self.model_id} ({self.device})...")
             self.processor = AutoProcessor.from_pretrained(self.model_id)
-            if hasattr(self.processor, "image_processor") and hasattr(self.processor.image_processor, "do_image_splitting"):
-                self.processor.image_processor.do_image_splitting = False
+            if hasattr(self.processor, "image_processor"):
+                ip = self.processor.image_processor
+                if hasattr(ip, "do_image_splitting"):
+                    ip.do_image_splitting = False
+                if hasattr(ip, "size") and isinstance(ip.size, dict) and "longest_edge" in ip.size:
+                    ip.size["longest_edge"] = 384
+                if hasattr(ip, "max_image_size") and isinstance(ip.max_image_size, dict) and "longest_edge" in ip.max_image_size:
+                    ip.max_image_size["longest_edge"] = 384
             self.model = _VLMAutoModel.from_pretrained(self.model_id, torch_dtype=self.dtype).to(self.device)
             self.model.eval()
             # Warmup single inference before arm connect
             dummy_crop = np.zeros((128, 128, 3), dtype=np.uint8)
-            self.verify(dummy_crop, "bottle")
+            self.verify(dummy_crop, "bottle", log_shape=True)
             print("   ✅ SmolVLM2-500M ready & warmed up (do_image_splitting=False)")
             return True
         except Exception as e:
@@ -1222,7 +1228,7 @@ class SmolVLM2Verifier:
             self.model = None
             return False
 
-    def verify(self, crop_bgr: np.ndarray, target_desc: str) -> Tuple[bool, str]:
+    def verify(self, crop_bgr: np.ndarray, target_desc: str, log_shape: bool = False) -> Tuple[bool, str]:
         if self.model is None or self.processor is None:
             return True, "vlm_unavailable_passthrough"
 
@@ -1244,11 +1250,16 @@ class SmolVLM2Verifier:
         pil_img = PILImage.fromarray(rgb)
         messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]}]
         prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True)
-        raw_inputs = self.processor(text=prompt, images=[pil_img], return_tensors="pt")
+        try:
+            raw_inputs = self.processor(text=prompt, images=[pil_img], do_image_splitting=False, return_tensors="pt")
+        except TypeError:
+            raw_inputs = self.processor(text=prompt, images=[pil_img], return_tensors="pt")
         inputs = {
             k: (v.to(self.device, dtype=self.dtype) if torch.is_floating_point(v) else v.to(self.device))
             for k, v in raw_inputs.items()
         }
+        if log_shape and "pixel_values" in inputs:
+            print(f"   📐 SmolVLM2 pixel_values shape: {tuple(inputs['pixel_values'].shape)}")
 
         t0 = time.perf_counter()
         with torch.inference_mode():
@@ -2733,6 +2744,35 @@ def detect_with_rotation(model, frame: np.ndarray, conf: float = 0.20, iou: floa
     return results
 
 
+def merge_nearby_boxes(boxes: List[Tuple[int, int, int, int]], gap_px: int = 45) -> List[Tuple[int, int, int, int]]:
+    """Merge fragmented/overlapping YOLO boxes (e.g. cap + crushed body) into full-object boxes."""
+    if len(boxes) <= 1:
+        return boxes
+    merged = list(boxes)
+    changed = True
+    while changed:
+        changed = False
+        out = []
+        used = [False] * len(merged)
+        for i in range(len(merged)):
+            if used[i]:
+                continue
+            ax1, ay1, ax2, ay2 = merged[i]
+            used[i] = True
+            for j in range(i + 1, len(merged)):
+                if used[j]:
+                    continue
+                bx1, by1, bx2, by2 = merged[j]
+                if not (ax2 + gap_px < bx1 or bx2 + gap_px < ax1 or ay2 + gap_px < by1 or by2 + gap_px < ay1):
+                    ax1, ay1 = min(ax1, bx1), min(ay1, by1)
+                    ax2, ay2 = max(ax2, bx2), max(ay2, by2)
+                    used[j] = True
+                    changed = True
+            out.append((ax1, ay1, ax2, ay2))
+        merged = out
+    return merged
+
+
 def compute_iou(boxA, boxB) -> float:
     xA, yA = max(boxA[0], boxB[0]), max(boxA[1], boxB[1])
     xB, yB = min(boxA[2], boxB[2]), min(boxA[3], boxB[3])
@@ -3124,7 +3164,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
     STATE = "SEARCHING"
     sweep_dir = 1.0
     sweep_pan = START_POS["shoulder_pan.pos"]
-    rejection_cache = RejectionCache3D(radius_mm=120.0, vacate_s=3.5)
+    rejection_cache = RejectionCache3D(radius_mm=160.0, vacate_s=4.0)
     _arm_is_stowed = [False]
 
     def _emergency_stow():
@@ -3189,40 +3229,48 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                 continue
             last_yolo_t = time.time()
 
-            results = detect_with_rotation(model, color, conf=YOLO_CONF, iou=0.45, target_class_ids=TARGET_CLASS_IDS, cycle_one_rotation=True)
+            results = detect_with_rotation(model, color, conf=YOLO_CONF, iou=0.55, target_class_ids=TARGET_CLASS_IDS, cycle_one_rotation=True)
             target_box, target_box_idx = None, -1
 
+            raw_boxes = []
             for i, box in enumerate(results[0].boxes):
                 if int(box.cls[0].item()) in TARGET_CLASS_IDS:
                     bx1, by1, bx2, by2 = map(int, box.xyxy[0].tolist())
-                    cx, cy = (bx1 + bx2) // 2, (by1 + by2) // 2
-                    box_w, box_h = max(10, bx2 - bx1), max(10, by2 - by1)
+                    raw_boxes.append((max(0, bx1), max(0, by1), min(w, bx2), min(h, by2), i, box))
+            merged_rects = merge_nearby_boxes([(b[0], b[1], b[2], b[3]) for b in raw_boxes], gap_px=50)
 
-                    depth_sample = cap.get_xyz(cx, cy, search_w=box_w // 2, search_h=box_h // 2)
-                    if depth_sample is None:
-                        for sx, sy in [
-                            (bx1 + box_w // 4, by1 + box_h // 4), (bx1 + 3 * box_w // 4, by1 + box_h // 4),
-                            (bx1 + box_w // 4, by1 + 3 * box_h // 4), (bx1 + 3 * box_w // 4, by1 + 3 * box_h // 4),
-                            (bx1 + box_w // 2, by1 + box_h // 4), (bx1 + box_w // 2, by1 + 3 * box_h // 4),
-                        ]:
-                            depth_sample = cap.get_xyz(sx, sy, search_w=max(10, box_w // 3), search_h=max(10, box_h // 3))
-                            if depth_sample is not None:
-                                break
-                    if depth_sample is None:
-                        cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 0, 255), 2)
-                        cv2.putText(display, "OUT OF DEPTH FOV", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
-                        continue
+            for bx1, by1, bx2, by2 in merged_rects:
+                cx, cy = (bx1 + bx2) // 2, (by1 + by2) // 2
+                box_w, box_h = max(10, bx2 - bx1), max(10, by2 - by1)
 
-                    cand_base_xyz = depth_to_arm_target(depth_sample, robot, penetration_mm=0.0, verbose=False)
-                    if rejection_cache.mark_seen_or_check(cand_base_xyz):
-                        cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 128, 255), 2)
-                        cv2.putText(display, "REJECTED (3D CACHED)", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 128, 255), 2)
-                        continue
+                depth_sample = cap.get_xyz(cx, cy, search_w=box_w // 2, search_h=box_h // 2)
+                if depth_sample is None:
+                    for sx, sy in [
+                        (bx1 + box_w // 4, by1 + box_h // 4), (bx1 + 3 * box_w // 4, by1 + box_h // 4),
+                        (bx1 + box_w // 4, by1 + 3 * box_h // 4), (bx1 + 3 * box_w // 4, by1 + 3 * box_h // 4),
+                        (bx1 + box_w // 2, by1 + box_h // 4), (bx1 + box_w // 2, by1 + 3 * box_h // 4),
+                    ]:
+                        depth_sample = cap.get_xyz(sx, sy, search_w=max(10, box_w // 3), search_h=max(10, box_h // 3))
+                        if depth_sample is not None:
+                            break
+                if depth_sample is None:
+                    cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 0, 255), 2)
+                    cv2.putText(display, "OUT OF DEPTH FOV", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+                    continue
 
-                    target_box, target_box_idx = box, i
-                    cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 255, 0), 2)
-                    cv2.putText(display, f"YOLO: {TARGET_DESC}", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
-                    break
+                cand_base_xyz = depth_to_arm_target(depth_sample, robot, penetration_mm=0.0, verbose=False)
+                if rejection_cache.mark_seen_or_check(cand_base_xyz):
+                    cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 128, 255), 2)
+                    cv2.putText(display, "REJECTED (3D CACHED)", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 128, 255), 2)
+                    continue
+
+                # Match first raw box inside merged rect for optional mask polygon
+                best_raw = next((b for b in raw_boxes if b[0] >= bx1 and b[1] >= by1 and b[2] <= bx2 and b[3] <= by2), None)
+                target_box = (bx1, by1, bx2, by2)
+                target_box_idx = best_raw[4] if best_raw is not None else -1
+                cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 255, 0), 2)
+                cv2.putText(display, f"YOLO: {TARGET_DESC}", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+                break
 
             rejection_cache.prune_vacated()
 
@@ -3242,7 +3290,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                     cv2.waitKey(1)
                 continue
 
-            x1, y1, x2, y2 = map(int, target_box.xyxy[0].tolist())
+            x1, y1, x2, y2 = target_box
             x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
 
             seg_mask = None
@@ -3254,12 +3302,19 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
             cv2.rectangle(display, (x1, y1), (x2, y2), (0, 255, 255), 2)
             cv2.circle(display, (obj_px, obj_py), 6, (0, 255, 0), -1)
             cv2.putText(display, f"YOLO: {TARGET_DESC}", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+
+            # Generous context crop so SmolVLM2 sees the FULL object body even if YOLO boxed only the cap/neck
+            pad_x = max(90, int(0.65 * (x2 - x1)))
+            pad_y = max(90, int(0.65 * (y2 - y1)))
+            vx1, vy1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
+            vx2, vy2 = min(w, x2 + pad_x), min(h, y2 + pad_y)
+            cv2.rectangle(display, (vx1, vy1), (vx2, vy2), (255, 0, 255), 1)
             _show_frame("Picker Vision", _make_vis(display, depth_colormap))
             if not HEADLESS:
                 cv2.waitKey(1)
 
             # Stage 0 Attribute Verification (SmolVLM2-500M Batch Gate + 3D Rejection Cache)
-            crop = color[max(0, y1 - 50):min(h, y2 + 50), max(0, x1 - 50):min(w, x2 + 50)]
+            crop = color[vy1:vy2, vx1:vx2]
             if crop.size == 0 or not verify_target_attributes(crop, TARGET_DESC):
                 rej_cam = cap.get_xyz((x1 + x2) // 2, (y1 + y2) // 2, search_w=20, search_h=20)
                 if rej_cam is not None:

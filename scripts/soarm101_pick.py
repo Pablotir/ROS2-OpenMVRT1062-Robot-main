@@ -1545,7 +1545,7 @@ class SemanticConfirmationGate:
         z_obj_min = float(np.percentile(P_obj_base[:, 2], 5))
         if z_table > (z_obj_min - 2.0):
             z_table = z_obj_min - 5.0
-        z_table = float(np.clip(z_table, -212.0, -150.0))
+        z_table = float(np.clip(z_table, -215.0, -80.0))
         return z_table, best_normal
 
 
@@ -1569,7 +1569,10 @@ def classify_object_geometry(P_obj_base: np.ndarray,
     is_cylinder_name = any(kw in str(target_label).lower() for kw in ["bottle", "can", "flask", "cup", "mug"])
 
     if is_cylinder_name:
-        is_standing_cylinder = (abs(v_main[2]) >= 0.50) and (z_span_obj >= 80.0) and (h_above_table >= 80.0)
+        # A standing cylinder has its long axis vertical (|v_main[2]| >= 0.50)
+        # and meaningful vertical span (>= 65mm). Relying on z_span_obj avoids
+        # misclassifying standing bottles as lying when table Z varies.
+        is_standing_cylinder = (abs(v_main[2]) >= 0.50) and (z_span_obj >= 65.0)
         is_flat_lying = not is_standing_cylinder
     else:
         is_standing_cylinder = False

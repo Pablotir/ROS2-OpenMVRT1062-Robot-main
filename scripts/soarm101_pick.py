@@ -1225,39 +1225,66 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[Tuple[st
 
 class RejectionCache3D:
     """
-    Caches rejected 3D object centroids (arm base frame) so YOLO-World skips them.
-    Stays permanently rejected while the object remains in place, and automatically
-    clears an entry if that 3D spot becomes empty for >= vacate_s seconds (e.g., object
-    was picked up, crushed, or swapped).
+    Caches rejected object centroids (arm base frame) + recent 2D bbox so YOLO-World
+    immediately skips them at live FPS without re-running SmolVLM2 every frame.
+    Clears automatically after vacate_s seconds once the object moves away.
     """
 
-    def __init__(self, radius_mm: float = 120.0, vacate_s: float = 1.2):
+    def __init__(self, radius_mm: float = 180.0, vacate_s: float = 4.0):
         self.radius_mm = radius_mm
         self.vacate_s = vacate_s
-        # [x, y, z, last_seen_t, reason]
+        # [x, y, z, last_seen_t, reason, bbox]
         self._entries: List[List[Any]] = []
 
-    def add(self, xyz_base: Tuple[float, float, float], reason: str = "rejected"):
+    def add(self, xyz_base: Optional[Tuple[float, float, float]], reason: str = "rejected",
+            bbox: Optional[Tuple[int, int, int, int]] = None):
+        if xyz_base is None and bbox is None:
+            return
         now = time.time()
         for e in self._entries:
-            if math.sqrt((xyz_base[0] - e[0]) ** 2 + (xyz_base[1] - e[1]) ** 2 + (xyz_base[2] - e[2]) ** 2) <= self.radius_mm:
-                e[0], e[1], e[2], e[3], e[4] = xyz_base[0], xyz_base[1], xyz_base[2], now, reason
+            hit_3d = (
+                xyz_base is not None and e[0] is not None
+                and math.sqrt((xyz_base[0] - e[0]) ** 2 + (xyz_base[1] - e[1]) ** 2 + (xyz_base[2] - e[2]) ** 2) <= self.radius_mm
+            )
+            hit_2d = (bbox is not None and e[5] is not None and compute_iou(list(bbox), list(e[5])) >= 0.55)
+            if hit_3d or hit_2d:
+                if xyz_base is not None:
+                    e[0], e[1], e[2] = xyz_base[0], xyz_base[1], xyz_base[2]
+                e[3], e[4] = now, reason
+                if bbox is not None:
+                    e[5] = tuple(bbox)
                 return
-        self._entries.append([xyz_base[0], xyz_base[1], xyz_base[2], now, reason])
-        print(f"   🚫 Cached 3D rejection at ({xyz_base[0]:+.0f}, {xyz_base[1]:+.0f}, {xyz_base[2]:+.0f}) mm [{reason}]")
+        px = (xyz_base[0], xyz_base[1], xyz_base[2]) if xyz_base is not None else (None, None, None)
+        self._entries.append([px[0], px[1], px[2], now, reason, tuple(bbox) if bbox is not None else None])
+        if xyz_base is not None:
+            print(f"   🚫 Cached 3D rejection at ({xyz_base[0]:+.0f}, {xyz_base[1]:+.0f}, {xyz_base[2]:+.0f}) mm [{reason}]")
+        else:
+            print(f"   🚫 Cached 2D rejection at box={bbox} [{reason}]")
 
-    def mark_seen_or_check(self, xyz_base: Optional[Tuple[float, float, float]]) -> bool:
-        if xyz_base is None:
-            return False
+    def mark_seen_or_check(self, xyz_base: Optional[Tuple[float, float, float]],
+                           bbox: Optional[Tuple[int, int, int, int]] = None) -> bool:
         now = time.time()
         for e in self._entries:
-            if math.sqrt((xyz_base[0] - e[0]) ** 2 + (xyz_base[1] - e[1]) ** 2 + (xyz_base[2] - e[2]) ** 2) <= self.radius_mm:
+            hit_3d = (
+                xyz_base is not None and e[0] is not None
+                and math.sqrt((xyz_base[0] - e[0]) ** 2 + (xyz_base[1] - e[1]) ** 2 + (xyz_base[2] - e[2]) ** 2) <= self.radius_mm
+            )
+            hit_2d = (bbox is not None and e[5] is not None and compute_iou(list(bbox), list(e[5])) >= 0.55)
+            if hit_3d or hit_2d:
                 e[3] = now
+                if bbox is not None:
+                    e[5] = tuple(bbox)
                 return True
         return False
 
+    def shift_timestamps(self, delta_s: float):
+        """Compensate cached timestamps for blocking VLM inference time on another object."""
+        if delta_s > 0.0:
+            for e in self._entries:
+                e[3] += delta_s
+
     def prune_vacated(self):
-        """Remove entries that have not been seen at their 3D location for >= vacate_s."""
+        """Remove entries that have not been seen for >= vacate_s."""
         if not self._entries:
             return
         now = time.time()
@@ -1266,7 +1293,10 @@ class RejectionCache3D:
             if (now - e[3]) <= self.vacate_s:
                 kept.append(e)
             else:
-                print(f"   ♻️  Cleared vacated 3D rejection at ({e[0]:+.0f}, {e[1]:+.0f}, {e[2]:+.0f}) mm")
+                if e[0] is not None:
+                    print(f"   ♻️  Cleared vacated 3D rejection at ({e[0]:+.0f}, {e[1]:+.0f}, {e[2]:+.0f}) mm")
+                else:
+                    print(f"   ♻️  Cleared vacated 2D rejection at box={e[5]}")
         self._entries = kept
 
 
@@ -3527,7 +3557,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
     STATE = "SEARCHING"
     sweep_dir = 1.0
     sweep_pan = START_POS["shoulder_pan.pos"]
-    rejection_cache = RejectionCache3D(radius_mm=160.0, vacate_s=4.0)
+    rejection_cache = RejectionCache3D(radius_mm=180.0, vacate_s=4.0)
     research_log = ResearchTrialLogger(enabled=True)
     _arm_is_stowed = [False]
 
@@ -3594,7 +3624,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
             last_yolo_t = time.time()
 
             results = detect_with_rotation(model, color, conf=YOLO_CONF, iou=0.55, target_class_ids=TARGET_CLASS_IDS, cycle_one_rotation=True)
-            target_box, target_box_idx = None, -1
+            target_box, target_box_idx, target_base_xyz = None, -1, None
 
             raw_boxes = []
             for i, box in enumerate(results[0].boxes):
@@ -3623,15 +3653,16 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                     continue
 
                 cand_base_xyz = depth_to_arm_target(depth_sample, robot, penetration_mm=0.0, verbose=False)
-                if rejection_cache.mark_seen_or_check(cand_base_xyz):
+                if rejection_cache.mark_seen_or_check(cand_base_xyz, bbox=(bx1, by1, bx2, by2)):
                     cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 128, 255), 2)
-                    cv2.putText(display, "REJECTED (3D CACHED)", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 128, 255), 2)
+                    cv2.putText(display, "REJECTED (CACHED)", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 128, 255), 2)
                     continue
 
                 # Match first raw box inside merged rect for optional mask polygon
                 best_raw = next((b for b in raw_boxes if b[0] >= bx1 and b[1] >= by1 and b[2] <= bx2 and b[3] <= by2), None)
                 target_box = (bx1, by1, bx2, by2)
                 target_box_idx = best_raw[4] if best_raw is not None else -1
+                target_base_xyz = cand_base_xyz
                 cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 255, 0), 2)
                 cv2.putText(display, f"YOLO: {TARGET_DESC}", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
                 break
@@ -3677,21 +3708,53 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
             if not HEADLESS:
                 cv2.waitKey(1)
 
-            # Stage 0 Attribute Verification (SmolVLM2-500M Batch Gate + 3D Rejection Cache)
-            crop = color[vy1:vy2, vx1:vx2]
-            vlm_ok, vlm_meta = (False, {"passed": False, "status": "empty_crop"}) if crop.size == 0 else verify_target_attributes(crop, TARGET_DESC, describe=describe)
+            # Stage 0 Attribute Verification (background VLM thread so main X11 preview stays live at 30 FPS)
+            crop = color[vy1:vy2, vx1:vx2].copy()
+            vlm_t0 = time.perf_counter()
+            if crop.size == 0:
+                vlm_ok, vlm_meta = False, {"passed": False, "status": "empty_crop"}
+            else:
+                vlm_out: Dict[str, Any] = {"res": None, "err": None}
+
+                def _run_vlm():
+                    try:
+                        vlm_out["res"] = verify_target_attributes(crop, TARGET_DESC, describe=describe)
+                    except Exception as exc:
+                        vlm_out["err"] = exc
+
+                vt = threading.Thread(target=_run_vlm, daemon=True)
+                vt.start()
+                while vt.is_alive():
+                    c_live, has_d_live, dmap_live = cap.read()
+                    if c_live is not None and has_d_live:
+                        live_disp = c_live.copy()
+                        cv2.rectangle(live_disp, (x1, y1), (x2, y2), (255, 200, 0), 2)
+                        cv2.putText(
+                            live_disp,
+                            f"VERIFYING (SmolVLM2)... {time.perf_counter() - vlm_t0:.1f}s",
+                            (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 200, 0), 2,
+                        )
+                        _show_frame("Picker Vision", _make_vis(live_disp, dmap_live))
+                    if not HEADLESS:
+                        cv2.waitKey(1)
+                    vt.join(timeout=0.03)
+                if vlm_out["err"] is not None:
+                    raise vlm_out["err"]
+                vlm_ok, vlm_meta = vlm_out["res"]
+            rejection_cache.shift_timestamps(time.perf_counter() - vlm_t0)
+
             if not vlm_ok:
-                rej_cam = cap.get_xyz((x1 + x2) // 2, (y1 + y2) // 2, search_w=20, search_h=20)
-                rej_base = depth_to_arm_target(rej_cam, robot, penetration_mm=0.0, verbose=False) if rej_cam is not None else None
-                if rej_base is not None and rej_base[2] <= -110.0:
-                    rejection_cache.add(rej_base, reason=TARGET_DESC)
-                print("⛔ [STEP: Stage 0 Decision] REJECTED by SmolVLM2 — caching 3D location & resuming SEARCHING.")
+                cache_xyz = target_base_xyz
+                if cache_xyz is None:
+                    rej_cam = cap.get_xyz((x1 + x2) // 2, (y1 + y2) // 2, search_w=20, search_h=20)
+                    cache_xyz = depth_to_arm_target(rej_cam, robot, penetration_mm=0.0, verbose=False) if rej_cam is not None else None
+                rejection_cache.add(cache_xyz, reason=TARGET_DESC, bbox=(x1, y1, x2, y2))
+                print("⛔ [STEP: Stage 0 Decision] REJECTED by SmolVLM2 — caching rejection & resuming live preview.")
                 research_log.log_trial({
                     "target_desc": TARGET_DESC, "bbox": [x1, y1, x2, y2], "outcome": "REJECTED_VLM",
-                    "rej_base_mm": list(rej_base) if rej_base else None, "vlm": vlm_meta,
+                    "rej_base_mm": list(cache_xyz) if cache_xyz else None, "vlm": vlm_meta,
                 }, crop_bgr=crop)
                 STATE = "SEARCHING"
-                time.sleep(0.2)
                 continue
 
             # Step 1: Visual servoing alignment in scan posture

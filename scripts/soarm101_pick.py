@@ -3264,7 +3264,12 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
 
     if use_vlm:
         _VLM_VERIFIER = SmolVLM2Verifier()
-        _VLM_VERIFIER.load()
+        if not _VLM_VERIFIER.load():
+            _, _chk = extract_base_object_and_checks(TARGET_DESC)
+            if len(_chk) > 1:
+                print(f"⛔ Aborting: '{TARGET_DESC}' requires SmolVLM2 attribute verification, which failed to load.")
+                print("   Fix transformers version first or pass --no-vlm to bypass attribute checks.")
+                return
 
     try:
         robot = connect_robot()

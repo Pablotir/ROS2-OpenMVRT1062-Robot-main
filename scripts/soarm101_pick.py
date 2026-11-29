@@ -1170,31 +1170,31 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[Tuple[st
 
     if has_cap_off:
         checks.append((
-            f"Is the {base_noun} missing its cap (open top with no lid)?",
-            f"Does the {base_noun} have a cap screwed onto the top?",
+            f"the {base_noun} has no cap or lid on top (completely open neck)",
+            f"the {base_noun} has a cap or lid closed on its top",
         ))
     elif has_cap_on:
         checks.append((
-            f"Does the {base_noun} have a cap screwed onto the top?",
-            f"Is the {base_noun} missing its cap (open top with no lid)?",
+            f"the {base_noun} has a cap or lid closed on its top",
+            f"the {base_noun} has no cap or lid on top (completely open neck)",
         ))
 
     if any(p in desc_low for p in ("crushed", "squished", "dented", "crumpled")):
         checks.append((
-            f"Is the {base_noun} crushed, dented, bent, or crumpled?",
-            f"Is the {base_noun} smooth, round, and uncrushed?",
+            f"the {base_noun} is crushed, dented, bent, or crumpled",
+            f"the {base_noun} is smooth, round, and uncrushed",
         ))
 
     if any(p in desc_low for p in ("folded", "creased")):
         checks.append((
-            f"Is the {base_noun} folded or creased?",
-            f"Is the {base_noun} flat and unfolded?",
+            f"the {base_noun} is folded or creased",
+            f"the {base_noun} is flat and unfolded",
         ))
 
     if any(p in desc_low for p in ("sparkly", "glittery", "glitter", "shiny", "metallic")):
         checks.append((
-            f"Does the {base_noun} look sparkly, glittery, or shiny?",
-            f"Is the {base_noun} matte and non-sparkly?",
+            f"the {base_noun} looks sparkly, glittery, or shiny",
+            f"the {base_noun} is matte and non-sparkly",
         ))
 
     stopwords = set(_BASE_OBJECT_NOUNS) | {
@@ -1211,13 +1211,13 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[Tuple[st
     if len(remaining) == 1:
         attr = remaining[0]
         checks.append((
-            f"Is the {base_noun} {attr}?",
-            f"Is the {base_noun} NOT {attr}?",
+            f"the {base_noun} is {attr}",
+            f"the {base_noun} is not {attr}",
         ))
     elif len(remaining) > 1:
         checks.append((
-            f"Does this {base_noun} match the description '{target_desc}'?",
-            f"Is this an ordinary {base_noun} that does NOT match '{target_desc}'?",
+            f"this {base_noun} matches '{target_desc}'",
+            f"this {base_noun} does NOT match '{target_desc}'",
         ))
 
     return base_noun, checks
@@ -1314,10 +1314,12 @@ class SmolVLM2Verifier:
             self.model.eval()
             self._yes_ids = self._collect_token_ids(["Yes", "yes", "YES"])
             self._no_ids = self._collect_token_ids(["No", "no", "NO"])
+            self._a_ids = self._collect_token_ids(["A", "a"])
+            self._b_ids = self._collect_token_ids(["B", "b"])
             # Warmup single inference before arm connect
             dummy_crop = np.zeros((256, 256, 3), dtype=np.uint8)
             self.verify(dummy_crop, "bottle", log_shape=True)
-            print("   ✅ SmolVLM2-500M ready & warmed up (batched Yes/No logit gate)")
+            print("   ✅ SmolVLM2-500M ready & warmed up (debiased A/B + Yes/No logit gate)")
             return True
         except Exception as e:
             print(f"   ⚠️  SmolVLM2 load failed ({e}) — running without VLM gate")
@@ -1339,6 +1341,14 @@ class SmolVLM2Verifier:
         return (
             "Ignore any white robotic gripper in the foreground. "
             f"Look closely at the target object. {question} Answer with Yes or No."
+        )
+
+    @staticmethod
+    def _wrap_ab_choice(opt_a: str, opt_b: str) -> str:
+        return (
+            "Ignore any white robotic gripper in the foreground. "
+            "Look closely at the target object's actual appearance. "
+            f"Which statement is true? (A) {opt_a}. (B) {opt_b}. Reply with only A or B."
         )
 
     def verify(self, crop_bgr: np.ndarray, target_desc: str, log_shape: bool = False,
@@ -1371,9 +1381,8 @@ class SmolVLM2Verifier:
         # Optional uncapped free-text description for research data collection & error analysis
         description_text = None
         describe_prompt_text = (
-            "Ignore any white robotic gripper in the foreground. In one short, factual sentence "
-            "without repeating yourself, describe the main object: its item type, color/label, "
-            "shape condition, and whether its top has a cap/lid or is open/uncapped."
+            "Ignore any white robotic gripper in the foreground. In one short sentence without repeating yourself, "
+            "describe the main object's color, label, shape condition, and what is on its top end."
         )
         describe_ms = 0.0
         if describe and not log_shape:
@@ -1400,19 +1409,20 @@ class SmolVLM2Verifier:
             print(f"      Prompt   : {describe_prompt_text}")
             print(f"      Response : {description_text}")
 
-        flat_questions: List[str] = []
         flat_wrapped: List[str] = []
         check_spans: List[Tuple[int, Optional[int]]] = []
-        for pos_q, neg_q in checks:
-            pos_idx = len(flat_questions)
-            flat_questions.append(pos_q)
-            flat_wrapped.append(self._wrap_yes_no_question(pos_q))
-            neg_idx = None
-            if neg_q is not None:
-                neg_idx = len(flat_questions)
-                flat_questions.append(neg_q)
-                flat_wrapped.append(self._wrap_yes_no_question(neg_q))
-            check_spans.append((pos_idx, neg_idx))
+        for pos_claim, neg_claim in checks:
+            if neg_claim is not None:
+                # Position-debiased 2-way forced choice: Pass 1 puts pos in (A), Pass 2 swaps pos into (B)
+                p1_idx = len(flat_wrapped)
+                flat_wrapped.append(self._wrap_ab_choice(pos_claim, neg_claim))
+                p2_idx = len(flat_wrapped)
+                flat_wrapped.append(self._wrap_ab_choice(neg_claim, pos_claim))
+                check_spans.append((p1_idx, p2_idx))
+            else:
+                idx = len(flat_wrapped)
+                flat_wrapped.append(self._wrap_yes_no_question(pos_claim))
+                check_spans.append((idx, None))
 
         prompts = []
         for wrapped_q in flat_wrapped:
@@ -1427,7 +1437,7 @@ class SmolVLM2Verifier:
 
         raw_inputs = self.processor(
             text=prompts,
-            images=[[pil_img] for _ in flat_questions],
+            images=[[pil_img] for _ in flat_wrapped],
             padding=True,
             return_tensors="pt",
         )
@@ -1444,47 +1454,59 @@ class SmolVLM2Verifier:
         last_logits = outputs.logits[:, -1, :].float()  # (B, vocab)
         dt_ms = (time.perf_counter() - t0) * 1000.0
 
-        def _logit_stats(row_idx: int) -> Tuple[float, float, float]:
-            yes_l = float(torch.max(last_logits[row_idx, self._yes_ids]).item())
-            no_l = float(torch.max(last_logits[row_idx, self._no_ids]).item())
-            p_yes = float(torch.softmax(torch.tensor([yes_l, no_l]), dim=0)[0].item())
-            return p_yes, yes_l, no_l
+        def _pair_stats(row_idx: int, pos_ids: List[int], neg_ids: List[int]) -> Tuple[float, float, float]:
+            l_pos = float(torch.max(last_logits[row_idx, pos_ids]).item())
+            l_neg = float(torch.max(last_logits[row_idx, neg_ids]).item())
+            p_pos = float(torch.softmax(torch.tensor([l_pos, l_neg]), dim=0)[0].item())
+            return p_pos, l_pos, l_neg
 
         verdicts = []
         parts = []
         check_scores = []
         if not log_shape:
-            print(f"   📍 [STEP: Stage 0b — Batched Yes/No Logit Gate ({dt_ms:.0f} ms)]")
-            print(f"      Wrapper  : {self._wrap_yes_no_question('<Q>')}")
-        for i, (pos_idx, neg_idx) in enumerate(check_spans):
-            p_pos, pos_yl, pos_nl = _logit_stats(pos_idx)
-            if neg_idx is not None:
-                p_neg, neg_yl, neg_nl = _logit_stats(neg_idx)
-                ok = (p_pos > p_neg) and (p_pos >= 0.50)
+            print(f"   📍 [STEP: Stage 0b — Batched Debiased Logit Gate ({dt_ms:.0f} ms)]")
+        for i, (idx1, idx2) in enumerate(check_spans):
+            if idx2 is not None:
+                # Pass 1: target claim is (A), opposite is (B)
+                p_a1, la1, lb1 = _pair_stats(idx1, self._a_ids, self._b_ids)
+                # Pass 2: opposite is (A), target claim is (B)
+                p_b2, lb2, la2 = _pair_stats(idx2, self._b_ids, self._a_ids)
+                # Symmetrized log-odds cancels both A/B token prior & slot-order bias
+                debiased_log_odds = 0.5 * ((la1 - lb1) + (lb2 - la2))
+                p_debiased = float(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, debiased_log_odds)))))
+                ok = debiased_log_odds > 0.0
                 verdicts.append(ok)
-                parts.append(f"{i + 1}:{'YES' if ok else 'NO'} ({p_pos * 100:.0f}% vs {p_neg * 100:.0f}%)")
+                parts.append(f"{i + 1}:{'YES' if ok else 'NO'} {p_debiased * 100:.0f}% (A={p_a1 * 100:.0f}%, B={p_b2 * 100:.0f}%)")
                 if not log_shape:
-                    print(f"      Check #{i + 1} (+) Prompt : {checks[i][0]}")
-                    print(f"                  Score  : P(Yes)={p_pos * 100:.1f}% (logits: yes={pos_yl:+.2f}, no={pos_nl:+.2f})")
-                    print(f"      Check #{i + 1} (-) Prompt : {checks[i][1]}")
-                    print(f"                  Score  : P(Yes)={p_neg * 100:.1f}% (logits: yes={neg_yl:+.2f}, no={neg_nl:+.2f}) -> {'PASS' if ok else 'FAIL'} (need + > - & >=50%)")
+                    print(f"      Check #{i + 1} [Counterbalanced A/B] Target=(+): {checks[i][0]}")
+                    print(f"                                        Other =(-): {checks[i][1]}")
+                    print(f"         Pass 1 Prompt : {flat_wrapped[idx1]}")
+                    print(f"                Score  : P(A=target)={p_a1 * 100:.1f}% (logits: A={la1:+.2f}, B={lb1:+.2f})")
+                    print(f"         Pass 2 Prompt : {flat_wrapped[idx2]}")
+                    print(f"                Score  : P(B=target)={p_b2 * 100:.1f}% (logits: A={la2:+.2f}, B={lb2:+.2f})")
+                    print(f"         => Debiased P(target)={p_debiased * 100:.1f}% (log-odds={debiased_log_odds:+.3f}) -> {'PASS' if ok else 'FAIL'} (need > 50%)")
                 check_scores.append({
-                    "check": i + 1, "pos_q": checks[i][0], "pos_prompt": flat_wrapped[pos_idx],
-                    "neg_q": checks[i][1], "neg_prompt": flat_wrapped[neg_idx],
-                    "p_pos": round(p_pos, 4), "pos_yes_logit": round(pos_yl, 4), "pos_no_logit": round(pos_nl, 4),
-                    "p_neg": round(p_neg, 4), "neg_yes_logit": round(neg_yl, 4), "neg_no_logit": round(neg_nl, 4),
+                    "check": i + 1, "mode": "counterbalanced_ab",
+                    "pos_claim": checks[i][0], "neg_claim": checks[i][1],
+                    "pass1_prompt": flat_wrapped[idx1], "pass2_prompt": flat_wrapped[idx2],
+                    "p_pass1_target_a": round(p_a1, 4), "pass1_a_logit": round(la1, 4), "pass1_b_logit": round(lb1, 4),
+                    "p_pass2_target_b": round(p_b2, 4), "pass2_a_logit": round(la2, 4), "pass2_b_logit": round(lb2, 4),
+                    "debiased_log_odds": round(debiased_log_odds, 4),
+                    "p_pos": round(p_debiased, 4),
                     "passed": ok,
                 })
             else:
+                p_pos, pos_yl, pos_nl = _pair_stats(idx1, self._yes_ids, self._no_ids)
                 thresh = 0.40 if i == 0 else 0.50
                 ok = p_pos >= thresh
                 verdicts.append(ok)
                 parts.append(f"{i + 1}:{'YES' if ok else 'NO'} {p_pos * 100:.0f}%")
                 if not log_shape:
-                    print(f"      Check #{i + 1} Prompt     : {checks[i][0]}")
-                    print(f"                  Score  : P(Yes)={p_pos * 100:.1f}% (logits: yes={pos_yl:+.2f}, no={pos_nl:+.2f}) -> {'PASS' if ok else 'FAIL'} (need >= {thresh * 100:.0f}%)")
+                    print(f"      Check #{i + 1} [Yes/No] Prompt : {flat_wrapped[idx1]}")
+                    print(f"                          Score  : P(Yes)={p_pos * 100:.1f}% (logits: yes={pos_yl:+.2f}, no={pos_nl:+.2f}) -> {'PASS' if ok else 'FAIL'} (need >= {thresh * 100:.0f}%)")
                 check_scores.append({
-                    "check": i + 1, "pos_q": checks[i][0], "pos_prompt": flat_wrapped[pos_idx],
+                    "check": i + 1, "mode": "yes_no",
+                    "pos_q": checks[i][0], "pos_prompt": flat_wrapped[idx1],
                     "neg_q": None, "neg_prompt": None,
                     "p_pos": round(p_pos, 4), "pos_yes_logit": round(pos_yl, 4), "pos_no_logit": round(pos_nl, 4),
                     "p_neg": None, "passed": ok,

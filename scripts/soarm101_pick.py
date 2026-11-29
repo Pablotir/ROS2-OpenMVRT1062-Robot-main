@@ -1334,9 +1334,10 @@ class SmolVLM2Verifier:
                     ids.append(enc[0])
         return ids
 
-    def verify(self, crop_bgr: np.ndarray, target_desc: str, log_shape: bool = False) -> Tuple[bool, str]:
+    def verify(self, crop_bgr: np.ndarray, target_desc: str, log_shape: bool = False,
+               describe: bool = False) -> Tuple[bool, Dict[str, Any]]:
         if self.model is None or self.processor is None:
-            return True, "vlm_unavailable_passthrough"
+            return True, {"status": "vlm_unavailable_passthrough"}
 
         from PIL import Image as PILImage
         _, checks = extract_base_object_and_checks(target_desc)
@@ -1348,6 +1349,35 @@ class SmolVLM2Verifier:
             proc_crop = cv2.resize(proc_crop, (max(32, int(cw * s)), max(32, int(ch * s))), interpolation=cv2.INTER_AREA)
         rgb = cv2.cvtColor(proc_crop, cv2.COLOR_BGR2RGB)
         pil_img = PILImage.fromarray(rgb)
+
+        # Optional uncapped free-text description for research data collection & error analysis
+        description_text = None
+        describe_ms = 0.0
+        if describe and not log_shape:
+            desc_msg = [{
+                "role": "user",
+                "content": [
+                    {"type": "image"},
+                    {"type": "text", "text": (
+                        "Describe this object in detail: what object is it, its shape/condition "
+                        "(intact, dented, crushed, folded), whether a cap/lid is present or missing "
+                        "and its color, and any foreground occlusions."
+                    )},
+                ],
+            }]
+            desc_prompt = self.processor.apply_chat_template(desc_msg, add_generation_prompt=True)
+            desc_raw = self.processor(text=desc_prompt, images=[pil_img], return_tensors="pt")
+            desc_in = {
+                k: (v.to(self.device, dtype=self.dtype) if torch.is_floating_point(v) else v.to(self.device))
+                for k, v in desc_raw.items()
+            }
+            td0 = time.perf_counter()
+            with torch.inference_mode():
+                out_ids = self.model.generate(**desc_in, max_new_tokens=512, do_sample=False)
+            gen_ids = out_ids[:, desc_in["input_ids"].shape[1]:]
+            description_text = self.processor.batch_decode(gen_ids, skip_special_tokens=True)[0].strip()
+            describe_ms = (time.perf_counter() - td0) * 1000.0
+            print(f"   📝 SmolVLM2 Uncapped Description ({describe_ms:.0f} ms):\n      {description_text}")
 
         flat_questions: List[str] = []
         check_spans: List[Tuple[int, Optional[int]]] = []
@@ -1397,6 +1427,7 @@ class SmolVLM2Verifier:
 
         verdicts = []
         parts = []
+        check_scores = []
         for i, (pos_idx, neg_idx) in enumerate(check_spans):
             p_pos = _p_yes(pos_idx)
             if neg_idx is not None:
@@ -1404,15 +1435,53 @@ class SmolVLM2Verifier:
                 ok = (p_pos > p_neg) and (p_pos >= 0.50)
                 verdicts.append(ok)
                 parts.append(f"{i + 1}:{'YES' if ok else 'NO'} ({p_pos * 100:.0f}% vs {p_neg * 100:.0f}%)")
+                check_scores.append({"check": i + 1, "pos_q": checks[i][0], "neg_q": checks[i][1], "p_pos": round(p_pos, 4), "p_neg": round(p_neg, 4), "passed": ok})
             else:
                 thresh = 0.40 if i == 0 else 0.50
                 ok = p_pos >= thresh
                 verdicts.append(ok)
                 parts.append(f"{i + 1}:{'YES' if ok else 'NO'} {p_pos * 100:.0f}%")
+                check_scores.append({"check": i + 1, "pos_q": checks[i][0], "neg_q": None, "p_pos": round(p_pos, 4), "p_neg": None, "passed": ok})
 
         summary = " | ".join(parts)
         print(f"   🧠 SmolVLM2 ({dt_ms:.0f} ms): [{summary}]")
-        return all(verdicts), summary
+        return all(verdicts), {
+            "passed": all(verdicts),
+            "summary": summary,
+            "vlm_ms": round(dt_ms, 2),
+            "describe_ms": round(describe_ms, 2),
+            "description": description_text,
+            "checks": check_scores,
+        }
+
+
+class ResearchTrialLogger:
+    """Logs structured trial JSONL records and crop images for research paper analysis."""
+
+    def __init__(self, enabled: bool = True):
+        self.enabled = enabled
+        self.trial_idx = 0
+        self.run_id = time.strftime("%Y%m%d_%H%M%S")
+        base_log = "/root/ros2_ws/logs" if os.path.exists("/root/ros2_ws/logs") else os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+        self.out_dir = os.path.join(base_log, "research_data", self.run_id)
+        self.crops_dir = os.path.join(self.out_dir, "crops")
+        self.jsonl_path = os.path.join(self.out_dir, "trials.jsonl")
+        if self.enabled:
+            os.makedirs(self.crops_dir, exist_ok=True)
+            print(f"📊 Research trial logging active: {self.jsonl_path}")
+
+    def log_trial(self, record: Dict[str, Any], crop_bgr: Optional[np.ndarray] = None) -> None:
+        if not self.enabled:
+            return
+        self.trial_idx += 1
+        record["trial_id"] = self.trial_idx
+        record["timestamp"] = time.time()
+        if crop_bgr is not None and crop_bgr.size > 0:
+            crop_file = f"trial_{self.trial_idx:04d}.jpg"
+            cv2.imwrite(os.path.join(self.crops_dir, crop_file), crop_bgr)
+            record["crop_file"] = crop_file
+        with open(self.jsonl_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, default=str) + "\n")
 
 
 def setup_smolvlm2():
@@ -1428,12 +1497,11 @@ def setup_smolvlm2():
 _VLM_VERIFIER: Optional[SmolVLM2Verifier] = None
 
 
-def verify_target_attributes(crop_bgr: np.ndarray, target_desc: str) -> bool:
+def verify_target_attributes(crop_bgr: np.ndarray, target_desc: str, describe: bool = False) -> Tuple[bool, Dict[str, Any]]:
     """Stage 0 batched SmolVLM2-500M attribute verification."""
     if _VLM_VERIFIER is None:
-        return True
-    passed, _ = _VLM_VERIFIER.verify(crop_bgr, target_desc)
-    return passed
+        return True, {"passed": True, "status": "vlm_disabled"}
+    return _VLM_VERIFIER.verify(crop_bgr, target_desc, describe=describe)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -3164,7 +3232,7 @@ def run_benchmark():
 # ═══════════════════════════════════════════════════════════════════════════════
 # Automatic Option 4 Pick-and-Place Loop
 # ═══════════════════════════════════════════════════════════════════════════════
-def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = None, use_vlm: bool = True, headless: bool = False):
+def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = None, use_vlm: bool = True, headless: bool = False, describe: bool = False):
     global T_CAM_WRIST, TARGET_DESC, YOLO_CLASS_ID, TARGET_CLASS_IDS, _VLM_VERIFIER, HEADLESS
 
     if headless:
@@ -3306,6 +3374,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
     sweep_dir = 1.0
     sweep_pan = START_POS["shoulder_pan.pos"]
     rejection_cache = RejectionCache3D(radius_mm=160.0, vacate_s=4.0)
+    research_log = ResearchTrialLogger(enabled=True)
     _arm_is_stowed = [False]
 
     def _emergency_stow():
@@ -3456,13 +3525,16 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
 
             # Stage 0 Attribute Verification (SmolVLM2-500M Batch Gate + 3D Rejection Cache)
             crop = color[vy1:vy2, vx1:vx2]
-            if crop.size == 0 or not verify_target_attributes(crop, TARGET_DESC):
+            vlm_ok, vlm_meta = (False, {"passed": False, "status": "empty_crop"}) if crop.size == 0 else verify_target_attributes(crop, TARGET_DESC, describe=describe)
+            if not vlm_ok:
                 rej_cam = cap.get_xyz((x1 + x2) // 2, (y1 + y2) // 2, search_w=20, search_h=20)
-                if rej_cam is not None:
-                    rej_base = depth_to_arm_target(rej_cam, robot, penetration_mm=0.0, verbose=False)
-                    # Only cache objects resting in the tabletop zone (avoid caching mid-air gripper horn/hand at Z > -110mm)
-                    if rej_base is not None and rej_base[2] <= -110.0:
-                        rejection_cache.add(rej_base, reason=TARGET_DESC)
+                rej_base = depth_to_arm_target(rej_cam, robot, penetration_mm=0.0, verbose=False) if rej_cam is not None else None
+                if rej_base is not None and rej_base[2] <= -110.0:
+                    rejection_cache.add(rej_base, reason=TARGET_DESC)
+                research_log.log_trial({
+                    "target_desc": TARGET_DESC, "bbox": [x1, y1, x2, y2], "outcome": "REJECTED_VLM",
+                    "rej_base_mm": list(rej_base) if rej_base else None, "vlm": vlm_meta,
+                }, crop_bgr=crop)
                 STATE = "SEARCHING"
                 time.sleep(0.2)
                 continue
@@ -3626,11 +3698,23 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                         break
 
             if grab_pos is None:
+                research_log.log_trial({
+                    "target_desc": TARGET_DESC, "bbox": [x1_a, y1_a, x2_a, y2_a], "outcome": "IK_FAILED",
+                    "vlm": vlm_meta,
+                }, crop_bgr=crop)
                 print("⚠️  IK: target outside reachable joint configuration — restarting search")
                 smooth_move(robot, START_POS, step_size=2.0, step_delay=0.03)
                 time.sleep(2.0)
                 STATE = "SEARCHING"
                 continue
+
+            research_log.log_trial({
+                "target_desc": TARGET_DESC, "bbox": [x1_a, y1_a, x2_a, y2_a], "outcome": "GRASP_PLANNED",
+                "used_anygrasp": bool(USE_TIER2_ANYGRASP and target_closed_grip == GRIPPER_CLOSED_POS_DEG),
+                "target_xyz_mm": list(final_target[:3]) if final_target else None,
+                "pitch_deg": target_pitch, "roll_deg": target_roll,
+                "vlm": vlm_meta,
+            }, crop_bgr=crop)
 
             if final_target is not None:
                 print(f"   🎯 Grasp Target: X={final_target[0]:+.0f}mm Y={final_target[1]:+.0f}mm Z={final_target[2]:+.0f}mm | Pitch={target_pitch:.1f}° Roll={target_roll:.1f}°")
@@ -3715,6 +3799,7 @@ def main():
     parser.add_argument("--calib", type=str, default=None, help="Path to hand_eye_calibration.yaml")
     parser.add_argument("--setup-smolvlm", action="store_true", help="Permanently download & cache SmolVLM2-500M-Video-Instruct")
     parser.add_argument("--no-vlm", action="store_true", help="Disable SmolVLM2 Stage 0 attribute verification")
+    parser.add_argument("--describe", action="store_true", help="Print uncapped SmolVLM2 scene description for each detection (research logging)")
     parser.add_argument("--headless", action="store_true", help="Disable OpenCV X11 window display")
     parser.add_argument("--test-unit", action="store_true", help="Run offline kinematic unit tests")
     parser.add_argument("--benchmark", action="store_true", help="Run offline synthetic AnyGrasp pipeline benchmark")
@@ -3730,7 +3815,7 @@ def main():
         run_benchmark()
         return
 
-    run_pick_loop(target_arg=args.target, calib_path=args.calib, use_vlm=not args.no_vlm, headless=args.headless)
+    run_pick_loop(target_arg=args.target, calib_path=args.calib, use_vlm=not args.no_vlm, headless=args.headless, describe=args.describe)
 
 
 if __name__ == "__main__":

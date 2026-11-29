@@ -343,7 +343,7 @@ SEARCH_SWEEP_SPEED  = 0.5
 ALIGN_MAX_FRAMES    = 150
 ALIGN_THRESHOLD     = 30
 ALIGN_CENTRED_NEED  = 4
-ALIGN_LOST_GRACE    = 5
+ALIGN_LOST_GRACE    = 8
 ALIGN_PAN_OFFSET    = 0
 ALIGN_PAN_K         = 0.08
 ALIGN_WRIST_K       = 0.10
@@ -1337,17 +1337,41 @@ class SmolVLM2Verifier:
         return ids
 
     @staticmethod
+    def _build_ends_zoom_crop(proc_crop: np.ndarray) -> np.ndarray:
+        """
+        Build a high-res close-up crop focusing on the bottle's cap / neck / ends
+        so small (~25px) caps get ~20+ visual tokens in SmolVLM2 instead of <1 token.
+        """
+        h, w = proc_crop.shape[:2]
+        if w > 1.35 * h and w >= 80:
+            end_w = max(24, int(0.42 * w))
+            left_end = proc_crop[:, :end_w]
+            right_end = proc_crop[:, w - end_w:]
+            sep = np.zeros((h, 8, 3), dtype=np.uint8)
+            zoom = cv2.hconcat([left_end, sep, right_end])
+        else:
+            top_h = max(24, int(0.50 * h))
+            zoom = proc_crop[:top_h, :]
+        zh, zw = zoom.shape[:2]
+        scale = 512.0 / float(max(zh, zw))
+        new_w = max(32, int(round(zw * scale)))
+        new_h = max(32, int(round(zh * scale)))
+        interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+        return cv2.resize(zoom, (new_w, new_h), interpolation=interp)
+
+    @staticmethod
     def _wrap_yes_no_question(question: str) -> str:
         return (
-            "Ignore any white robotic gripper in the foreground. "
-            f"Look closely at the target object. {question} Answer with Yes or No."
+            "Image 1 shows the full object and Image 2 zooms into its top or ends "
+            "(ignore any white robotic gripper). Look closely at Image 1. "
+            f"{question} Answer with Yes or No."
         )
 
     @staticmethod
     def _wrap_ab_choice(opt_a: str, opt_b: str) -> str:
         return (
-            "Ignore any white robotic gripper in the foreground. "
-            "Look closely at the target object's actual appearance. "
+            "Image 1 shows the full object and Image 2 zooms closely into its top or ends "
+            "(ignore any white robotic gripper). Look carefully at Image 2 for whether a cap or lid is present. "
             f"Which statement is true? (A) {opt_a}. (B) {opt_b}. Reply with only A or B."
         )
 
@@ -1368,21 +1392,24 @@ class SmolVLM2Verifier:
             s = 512.0 / float(max(ch, cw))
             proc_crop = cv2.resize(proc_crop, (max(32, int(cw * s)), max(32, int(ch * s))), interpolation=cv2.INTER_AREA)
         vlm_h, vlm_w = proc_crop.shape[:2]
-        rgb = cv2.cvtColor(proc_crop, cv2.COLOR_BGR2RGB)
-        pil_img = PILImage.fromarray(rgb)
+        zoom_crop = self._build_ends_zoom_crop(proc_crop)
+        zh, zw = zoom_crop.shape[:2]
+        pil_img = PILImage.fromarray(cv2.cvtColor(proc_crop, cv2.COLOR_BGR2RGB))
+        pil_zoom = PILImage.fromarray(cv2.cvtColor(zoom_crop, cv2.COLOR_BGR2RGB))
 
         if not log_shape:
             print(
-                f"\n🔎 [STEP: Stage 0 — SmolVLM2 Verification] target='{target_desc}' | "
-                f"crop={orig_w}x{orig_h} -> vlm_input={vlm_w}x{vlm_h} | "
+                f"\n🔎 [STEP: Stage 0 — SmolVLM2 Dual-View Verification] target='{target_desc}' | "
+                f"crop={orig_w}x{orig_h} -> full={vlm_w}x{vlm_h}, ends_zoom={zw}x{zh} | "
                 f"luma={raw_luma:.1f} (low_light_boost={'ON' if low_light_applied else 'OFF'})"
             )
 
         # Optional uncapped free-text description for research data collection & error analysis
         description_text = None
         describe_prompt_text = (
-            "Ignore any white robotic gripper in the foreground. In one short sentence without repeating yourself, "
-            "describe the main object's color, label, shape condition, and what is on its top end."
+            "Image 1 shows the full object and Image 2 zooms into its top or ends (ignore any white robotic gripper). "
+            "In one short sentence without repeating yourself, describe the main object's color, label, "
+            "shape condition, and what is on its top end in Image 2."
         )
         describe_ms = 0.0
         if describe and not log_shape:
@@ -1390,11 +1417,12 @@ class SmolVLM2Verifier:
                 "role": "user",
                 "content": [
                     {"type": "image"},
+                    {"type": "image"},
                     {"type": "text", "text": describe_prompt_text},
                 ],
             }]
             desc_prompt = self.processor.apply_chat_template(desc_msg, add_generation_prompt=True)
-            desc_raw = self.processor(text=desc_prompt, images=[pil_img], return_tensors="pt")
+            desc_raw = self.processor(text=desc_prompt, images=[pil_img, pil_zoom], return_tensors="pt")
             desc_in = {
                 k: (v.to(self.device, dtype=self.dtype) if torch.is_floating_point(v) else v.to(self.device))
                 for k, v in desc_raw.items()
@@ -1430,6 +1458,7 @@ class SmolVLM2Verifier:
                 "role": "user",
                 "content": [
                     {"type": "image"},
+                    {"type": "image"},
                     {"type": "text", "text": wrapped_q}
                 ],
             }]
@@ -1437,7 +1466,7 @@ class SmolVLM2Verifier:
 
         raw_inputs = self.processor(
             text=prompts,
-            images=[[pil_img] for _ in flat_wrapped],
+            images=[[pil_img, pil_zoom] for _ in flat_wrapped],
             padding=True,
             return_tensors="pt",
         )
@@ -1463,8 +1492,9 @@ class SmolVLM2Verifier:
         verdicts = []
         parts = []
         check_scores = []
+        min_ab_log_odds = 0.14  # >= 53.5% debiased confidence so ~50% coin-flips are rejected
         if not log_shape:
-            print(f"   📍 [STEP: Stage 0b — Batched Debiased Logit Gate ({dt_ms:.0f} ms)]")
+            print(f"   📍 [STEP: Stage 0b — Batched Debiased Dual-View Logit Gate ({dt_ms:.0f} ms)]")
         for i, (idx1, idx2) in enumerate(check_spans):
             if idx2 is not None:
                 # Pass 1: target claim is (A), opposite is (B)
@@ -1474,7 +1504,7 @@ class SmolVLM2Verifier:
                 # Symmetrized log-odds cancels both A/B token prior & slot-order bias
                 debiased_log_odds = 0.5 * ((la1 - lb1) + (lb2 - la2))
                 p_debiased = float(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, debiased_log_odds)))))
-                ok = debiased_log_odds > 0.0
+                ok = debiased_log_odds >= min_ab_log_odds
                 verdicts.append(ok)
                 parts.append(f"{i + 1}:{'YES' if ok else 'NO'} {p_debiased * 100:.0f}% (A={p_a1 * 100:.0f}%, B={p_b2 * 100:.0f}%)")
                 if not log_shape:
@@ -1484,7 +1514,7 @@ class SmolVLM2Verifier:
                     print(f"                Score  : P(A=target)={p_a1 * 100:.1f}% (logits: A={la1:+.2f}, B={lb1:+.2f})")
                     print(f"         Pass 2 Prompt : {flat_wrapped[idx2]}")
                     print(f"                Score  : P(B=target)={p_b2 * 100:.1f}% (logits: A={la2:+.2f}, B={lb2:+.2f})")
-                    print(f"         => Debiased P(target)={p_debiased * 100:.1f}% (log-odds={debiased_log_odds:+.3f}) -> {'PASS' if ok else 'FAIL'} (need > 50%)")
+                    print(f"         => Debiased P(target)={p_debiased * 100:.1f}% (log-odds={debiased_log_odds:+.3f}) -> {'PASS' if ok else 'FAIL'} (need >= 53.5%, log-odds >= +{min_ab_log_odds:.2f})")
                 check_scores.append({
                     "check": i + 1, "mode": "counterbalanced_ab",
                     "pos_claim": checks[i][0], "neg_claim": checks[i][1],
@@ -1524,10 +1554,12 @@ class SmolVLM2Verifier:
             "description": description_text,
             "crop_orig_wh": [orig_w, orig_h],
             "crop_vlm_wh": [vlm_w, vlm_h],
+            "crop_zoom_wh": [zw, zh],
             "crop_mean_luma": round(raw_luma, 2),
             "low_light_boost": low_light_applied,
             "checks": check_scores,
             "_vlm_input_bgr": proc_crop,
+            "_vlm_zoom_bgr": zoom_crop,
         }
 
 
@@ -1553,10 +1585,11 @@ class ResearchTrialLogger:
         rec = dict(record)
         rec["trial_id"] = self.trial_idx
         rec["timestamp"] = time.time()
-        vlm_in_bgr = None
+        vlm_in_bgr, vlm_zoom_bgr = None, None
         if isinstance(rec.get("vlm"), dict):
             vlm_clean = dict(rec["vlm"])
             vlm_in_bgr = vlm_clean.pop("_vlm_input_bgr", None)
+            vlm_zoom_bgr = vlm_clean.pop("_vlm_zoom_bgr", None)
             rec["vlm"] = vlm_clean
         if crop_bgr is not None and crop_bgr.size > 0:
             crop_file = f"trial_{self.trial_idx:04d}.jpg"
@@ -1566,6 +1599,10 @@ class ResearchTrialLogger:
             vlm_file = f"trial_{self.trial_idx:04d}_vlm.jpg"
             cv2.imwrite(os.path.join(self.crops_dir, vlm_file), vlm_in_bgr)
             rec["vlm_crop_file"] = vlm_file
+        if vlm_zoom_bgr is not None and vlm_zoom_bgr.size > 0:
+            zoom_file = f"trial_{self.trial_idx:04d}_zoom.jpg"
+            cv2.imwrite(os.path.join(self.crops_dir, zoom_file), vlm_zoom_bgr)
+            rec["vlm_zoom_file"] = zoom_file
         with open(self.jsonl_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, default=str) + "\n")
         print(f"   💾 [Research Log] Trial #{self.trial_idx} ({rec.get('outcome', '?')}) saved -> {rec.get('vlm_crop_file') or rec.get('crop_file', 'no_img')}")
@@ -3066,7 +3103,7 @@ def compute_iou(boxA, boxB) -> float:
 
 
 class ObjectTracker:
-    def __init__(self, ema_alpha: float = 0.65, max_memory_frames: int = 8):
+    def __init__(self, ema_alpha: float = 0.50, max_memory_frames: int = 10):
         self.smooth_box = None
         self.smooth_center = None
         self.last_box = None
@@ -3095,7 +3132,8 @@ class ObjectTracker:
 
     def detect(self, frame, yolo_results, model_class_id):
         fh, fw = frame.shape[:2]
-        valid_candidates = []
+        raw_rects = []
+        raw_polys = []
         if yolo_results is not None and len(yolo_results) > 0 and yolo_results[0].boxes is not None:
             has_masks = hasattr(yolo_results[0], "masks") and yolo_results[0].masks is not None and hasattr(yolo_results[0].masks, "xy")
             for box_idx, box in enumerate(yolo_results[0].boxes):
@@ -3108,18 +3146,36 @@ class ObjectTracker:
 
                 bx1, by1, bx2, by2 = map(int, box.xyxy[0].tolist())
                 bx1, by1, bx2, by2 = max(0, bx1), max(0, by1), min(fw, bx2), min(fh, by2)
-                cand_box = [float(bx1), float(by1), float(bx2), float(by2)]
-                cand_cx, cand_cy = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
-                cand_area = ((bx2 - bx1) / fw) * ((by2 - by1) / fh)
+                raw_rects.append((bx1, by1, bx2, by2))
                 poly = yolo_results[0].masks.xy[box_idx] if (has_masks and box_idx < len(yolo_results[0].masks.xy)) else None
+                raw_polys.append(poly)
 
-                if self.smooth_box is not None:
-                    iou = compute_iou(self.smooth_box, cand_box)
-                    dist = math.hypot(cand_cx - (self.smooth_box[0] + self.smooth_box[2]) / 2.0, cand_cy - (self.smooth_box[1] + self.smooth_box[3]) / 2.0)
-                    if iou >= 0.10 or dist < 250.0:
-                        valid_candidates.append((iou * 0.65 + max(0.0, 1.0 - (dist / float(fw))) * 0.35, cand_box, cand_area, poly))
-                else:
-                    valid_candidates.append((1.0, cand_box, cand_area, poly))
+        # Merge fragmented/reflective sub-detections (e.g., bottle label vs lower clear body) into full boxes
+        merged_rects = merge_nearby_boxes(raw_rects, gap_px=50)
+        valid_candidates = []
+        for bx1, by1, bx2, by2 in merged_rects:
+            cand_box = [float(bx1), float(by1), float(bx2), float(by2)]
+            cand_cx, cand_cy = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
+            cand_area = ((bx2 - bx1) / fw) * ((by2 - by1) / fh)
+            poly = None
+            if len(raw_rects) == 1:
+                poly = raw_polys[0]
+            else:
+                for (rx1, ry1, rx2, ry2), rp in zip(raw_rects, raw_polys):
+                    if rp is not None and rx1 >= bx1 and ry1 >= by1 and rx2 <= bx2 and ry2 <= by2:
+                        r_area = (rx2 - rx1) * (ry2 - ry1)
+                        m_area = max(1, (bx2 - bx1) * (by2 - by1))
+                        if r_area >= 0.40 * m_area:
+                            poly = rp
+                            break
+
+            if self.smooth_box is not None:
+                iou = compute_iou(self.smooth_box, cand_box)
+                dist = math.hypot(cand_cx - (self.smooth_box[0] + self.smooth_box[2]) / 2.0, cand_cy - (self.smooth_box[1] + self.smooth_box[3]) / 2.0)
+                if iou >= 0.05 or dist < 250.0:
+                    valid_candidates.append((iou * 0.65 + max(0.0, 1.0 - (dist / float(fw))) * 0.35, cand_box, cand_area, poly))
+            else:
+                valid_candidates.append((1.0, cand_box, cand_area, poly))
 
         if valid_candidates:
             valid_candidates.sort(key=lambda item: item[0], reverse=True)
@@ -3155,6 +3211,7 @@ def align_arm(robot, cap: RealSenseStream, model, tracker: ObjectTracker,
     centred_streak, lost_streak = 0, 0
     last_obj_pixel = None
     effective_max = max_frames if max_frames is not None else ALIGN_MAX_FRAMES
+    align_conf = max(0.09, YOLO_CONF * 0.65)
 
     initial_pos = get_pos(robot)
     start_pan = initial_pos.get("shoulder_pan.pos", 0.0)
@@ -3168,7 +3225,13 @@ def align_arm(robot, cap: RealSenseStream, model, tracker: ObjectTracker,
         h, w = color.shape[:2]
         frame_cx, frame_cy = (w // 2) + ALIGN_PAN_OFFSET, h // 2
 
-        results = detect_with_rotation(model, color, conf=YOLO_CONF, iou=0.45, target_class_ids=TARGET_CLASS_IDS, cycle_one_rotation=True)
+        results = detect_with_rotation(model, color, conf=align_conf, iou=0.45, target_class_ids=TARGET_CLASS_IDS, cycle_one_rotation=True)
+        has_hit = (
+            results is not None and len(results) > 0 and results[0].boxes is not None
+            and any(int(b.cls[0].item()) in TARGET_CLASS_IDS for b in results[0].boxes)
+        )
+        if not has_hit:
+            results = detect_with_rotation(model, color, conf=align_conf, iou=0.45, target_class_ids=TARGET_CLASS_IDS, cycle_one_rotation=False)
         found, center, _, src = tracker.detect(color, results, TARGET_CLASS_IDS)
 
         display = color.copy()

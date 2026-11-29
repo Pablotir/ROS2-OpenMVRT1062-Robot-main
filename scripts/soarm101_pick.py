@@ -1123,31 +1123,57 @@ _BASE_OBJECT_NOUNS = [
 
 def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[Tuple[str, Optional[str]]]]:
     """
-    Splits any user phrase into:
+    Splits any natural user phrase (e.g. 'bottle with its missing grey translucent cap',
+    'crushed bottle', 'folded blue towel', 'mug with a chipped rim') into:
       1. base_noun: single object class for fast YOLO-World detection
       2. checks:    list of (positive_question, optional_opposite_question) pairs.
-                    When an opposite question is present, the check passes only if
-                    P_yes(positive) > P_yes(opposite), cancelling out 'Yes' bias.
+    Handles absence clauses ('missing ... cap', 'without ...') so modifiers inside the
+    absent clause aren't treated as required attributes of the object itself, and falls
+    back to a universal contrastive full-phrase check for any arbitrary description.
     """
+    import re
     desc_low = target_desc.strip().lower()
-    words = [w.strip(".,!?;:'\"") for w in desc_low.split() if w.strip(".,!?;:'\"")]
+    raw_words = [w.strip(".,!?;:'\"") for w in desc_low.split() if w.strip(".,!?;:'\"")]
 
     base_noun = None
     for noun in _BASE_OBJECT_NOUNS:
-        if noun in words or noun in desc_low:
+        if noun in raw_words or re.search(rf"\b{re.escape(noun)}\b", desc_low):
             base_noun = noun
             break
     if base_noun is None:
-        base_noun = words[-1] if words else "object"
+        base_noun = raw_words[-1] if raw_words else "object"
 
     checks: List[Tuple[str, Optional[str]]] = [(f"Is the main object a {base_noun}?", None)]
 
-    if any(p in desc_low for p in ("cap removed", "no cap", "without cap", "without a cap", "cap off", "uncapped")):
+    # Split off absence/negation clause (e.g. "missing grey translucent cap", "without lid")
+    neg_triggers = ("missing", "without", "no", "lacking", "removed", "off")
+    pos_words: List[str] = []
+    has_cap_off = any(p in desc_low for p in ("cap removed", "no cap", "without cap", "without a cap", "cap off", "uncapped")) or (
+        "cap" in raw_words and any(t in raw_words for t in ("missing", "without", "no", "removed", "off", "lacking"))
+    )
+    has_cap_on = (not has_cap_off) and (
+        any(p in desc_low for p in ("cap on", "with cap", "with a cap", "capped"))
+    )
+
+    in_absence_clause = False
+    for w in raw_words:
+        if w in neg_triggers:
+            in_absence_clause = True
+            continue
+        if in_absence_clause:
+            # Stop ignoring once we hit a conjunction or the base noun itself
+            if w in ("and", "but", base_noun):
+                in_absence_clause = False
+            else:
+                continue
+        pos_words.append(w)
+
+    if has_cap_off:
         checks.append((
             f"Is the {base_noun} missing its cap (open top with no lid)?",
             f"Does the {base_noun} have a cap screwed onto the top?",
         ))
-    elif any(p in desc_low for p in ("cap on", "with cap", "with a cap", "capped")):
+    elif has_cap_on:
         checks.append((
             f"Does the {base_noun} have a cap screwed onto the top?",
             f"Is the {base_noun} missing its cap (open top with no lid)?",
@@ -1160,19 +1186,39 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[Tuple[st
         ))
 
     if any(p in desc_low for p in ("folded", "creased")):
-        checks.append((f"Is the {base_noun} folded or creased?", None))
+        checks.append((
+            f"Is the {base_noun} folded or creased?",
+            f"Is the {base_noun} flat and unfolded?",
+        ))
 
     if any(p in desc_low for p in ("sparkly", "glittery", "glitter", "shiny", "metallic")):
-        checks.append((f"Does the {base_noun} look sparkly, glittery, or shiny?", None))
+        checks.append((
+            f"Does the {base_noun} look sparkly, glittery, or shiny?",
+            f"Is the {base_noun} matte and non-sparkly?",
+        ))
 
-    handled = set(_BASE_OBJECT_NOUNS) | {
-        "with", "a", "an", "the", "that", "has", "been", "is", "are", "of",
-        "cap", "removed", "no", "without", "off", "on", "uncapped", "capped",
+    stopwords = set(_BASE_OBJECT_NOUNS) | {
+        "with", "its", "their", "a", "an", "the", "that", "has", "have", "been",
+        "is", "are", "of", "on", "in", "for", "to", "and", "but", "very", "really",
+        "cap", "removed", "no", "without", "off", "uncapped", "capped", "missing", "lacking",
         "crushed", "squished", "dented", "crumpled", "folded", "creased",
         "sparkly", "glittery", "glitter", "shiny", "metallic", "looks", "look",
     }
-    for attr in [w for w in words if w not in handled]:
-        checks.append((f"Does the {base_noun} have the attribute '{attr}'?", None))
+    remaining = [w for w in pos_words if w not in stopwords]
+
+    # If there are remaining condition/attribute words (or multi-word custom condition like "chipped rim"),
+    # verify the user's exact phrase contrastively when multiple words exist, or single attribute if 1 word.
+    if len(remaining) == 1:
+        attr = remaining[0]
+        checks.append((
+            f"Is the {base_noun} {attr}?",
+            f"Is the {base_noun} NOT {attr}?",
+        ))
+    elif len(remaining) > 1:
+        checks.append((
+            f"Does this {base_noun} match the description '{target_desc}'?",
+            f"Is this an ordinary {base_noun} that does NOT match '{target_desc}'?",
+        ))
 
     return base_noun, checks
 

@@ -17,6 +17,7 @@ import time
 import math
 import json
 import glob
+import shutil
 import signal
 import atexit
 import logging
@@ -27,6 +28,41 @@ import subprocess
 import gc
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple, Optional, Any
+
+# ── Disable X11 MIT-SHM inside Docker BEFORE any GUI/CUDA library loads ──────
+# GTK3 (used by OpenCV cv2.imshow) ignores env vars and calls XShmAttach across
+# Docker's IPC boundary, causing fatal Gdk-ERROR BadAccess/BadValue crashes.
+# Returning 0 from XShmQueryExtension forces GTK3 onto standard XPutImage.
+def _ensure_no_mitshm_preload():
+    if not os.path.exists("/.dockerenv"):
+        return
+    if not sys.argv or not os.path.isfile(sys.argv[0]):
+        return
+    so_path = "/tmp/no_mitshm.so"
+    if so_path in os.environ.get("LD_PRELOAD", ""):
+        return
+    gcc = shutil.which("gcc")
+    if not gcc:
+        return
+    if not os.path.exists(so_path):
+        c_src = (
+            "int XShmQueryExtension(void *d) { return 0; }\n"
+            "int XShmQueryVersion(void *d, int *a, int *b, int *c) { return 0; }\n"
+        )
+        try:
+            c_path = "/tmp/no_mitshm.c"
+            with open(c_path, "w") as f:
+                f.write(c_src)
+            subprocess.run([gcc, "-shared", "-fPIC", "-O2", c_path, "-o", so_path], check=True)
+        except Exception:
+            return
+    if os.path.exists(so_path):
+        prev = os.environ.get("LD_PRELOAD", "").strip()
+        os.environ["LD_PRELOAD"] = f"{so_path}:{prev}" if prev else so_path
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
+_ensure_no_mitshm_preload()
 
 # ── JetPack / aarch64 CUDA Runtime & Memory Safety ───────────────────────────
 # Prevent PyTorch/OpenMP glibc heap corruption on Jetson Orin (aarch64)
@@ -173,34 +209,15 @@ def _setup_native_display() -> bool:
                 pass
 
         try:
-            # Probe realistic 848x480 multi-frame cv2.imshow in an isolated subprocess
-            # so a Docker GDK MIT-SHM BadAccess/BadValue crash never kills the main script.
-            probe_code = (
-                "import os; "
-                "os.environ.setdefault('_X11_NO_MITSHM', '1'); "
-                "os.environ.setdefault('GDK_SYNCHRONIZE', '1'); "
-                "import cv2, numpy as np; "
-                "cv2.namedWindow('__p__', cv2.WINDOW_AUTOSIZE); "
-                "img = np.zeros((480, 848, 3), dtype=np.uint8); "
-                "[(img.__setitem__((slice(None), slice(None), 0), i * 15), cv2.imshow('__p__', img), cv2.waitKey(1)) for i in range(15)]; "
-                "cv2.destroyAllWindows(); cv2.waitKey(1)"
-            )
-            res = subprocess.run(
-                [sys.executable, "-c", probe_code],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                timeout=3.0,
-            )
-            if res.returncode == 0:
-                HEADLESS = False
-                print(f"🖥️  Jetson screen connected! Native live popup window enabled on DISPLAY={disp}.")
-                return True
-            err_txt = res.stderr.decode("utf-8", errors="ignore")
-            if "MIT-SHM" in err_txt or "Gdk-ERROR" in err_txt:
-                print(f"⚠️  GDK MIT-SHM blocked on DISPLAY={disp} (container lacks ipc: host) — switching to headless mode.")
-                print("👉 To enable the live popup window, run once outside container: docker compose down && docker compose up -d")
-                HEADLESS = True
-                return False
+            test_win = "__display_probe__"
+            cv2.namedWindow(test_win, cv2.WINDOW_AUTOSIZE)
+            cv2.imshow(test_win, np.zeros((10, 10, 3), dtype=np.uint8))
+            cv2.waitKey(1)
+            cv2.destroyWindow(test_win)
+            cv2.waitKey(1)
+            HEADLESS = False
+            print(f"🖥️  Jetson screen connected! Native live popup window enabled on DISPLAY={disp}.")
+            return True
         except Exception:
             continue
 
@@ -213,27 +230,19 @@ def _setup_native_display() -> bool:
     return False
 
 
-def _init_display_mode(force_gui: bool = False) -> None:
-    global HEADLESS
-    if not force_gui and os.path.exists("/.dockerenv") and os.environ.get("IPC_HOST") != "1":
-        HEADLESS = True
-        print("ℹ️  Running headless inside isolated-IPC Docker (prevents GDK MIT-SHM crash).")
-        print("👉 Pass --gui to force cv2.imshow, or restart container once with: docker compose down && docker compose up -d")
-        return
+def _init_display_mode() -> None:
     _setup_native_display()
 
 
 def _show_frame(name: str, img: np.ndarray) -> None:
-    global HEADLESS, _last_show_t
+    global HEADLESS
     if HEADLESS or img is None or img.size == 0:
         return
-    now = time.time()
-    if (now - _last_show_t) < 0.066:  # Cap X11 redraws to ~15 Hz to reduce GDK/SHM pressure
-        return
-    _last_show_t = now
     try:
         if name not in _windows_created:
-            cv2.namedWindow(name, cv2.WINDOW_AUTOSIZE)
+            cv2.namedWindow(name, cv2.WINDOW_NORMAL)
+            h, w = img.shape[:2]
+            cv2.resizeWindow(name, min(w, 1280), min(h, 720))
             _windows_created.add(name)
         cv2.imshow(name, np.ascontiguousarray(img, dtype=np.uint8))
         cv2.waitKey(1)
@@ -3109,13 +3118,13 @@ def run_benchmark():
 # ═══════════════════════════════════════════════════════════════════════════════
 # Automatic Option 4 Pick-and-Place Loop
 # ═══════════════════════════════════════════════════════════════════════════════
-def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = None, use_vlm: bool = True, headless: bool = False, force_gui: bool = False):
+def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = None, use_vlm: bool = True, headless: bool = False):
     global T_CAM_WRIST, TARGET_DESC, YOLO_CLASS_ID, TARGET_CLASS_IDS, _VLM_VERIFIER, HEADLESS
 
     if headless:
         HEADLESS = True
     else:
-        _init_display_mode(force_gui=force_gui)
+        _init_display_mode()
     print("🚀 Initialising SO-ARM101 RealSense D405 + AnyGrasp Pick-and-Place Pipeline...")
 
     T_CAM_WRIST = load_hand_eye_calibration(calib_path, strict=False)
@@ -3655,8 +3664,7 @@ def main():
     parser.add_argument("--calib", type=str, default=None, help="Path to hand_eye_calibration.yaml")
     parser.add_argument("--setup-smolvlm", action="store_true", help="Permanently download & cache SmolVLM2-500M-Video-Instruct")
     parser.add_argument("--no-vlm", action="store_true", help="Disable SmolVLM2 Stage 0 attribute verification")
-    parser.add_argument("--headless", action="store_true", help="Disable OpenCV X11 window display (avoids Docker MIT-SHM)")
-    parser.add_argument("--gui", action="store_true", help="Force native cv2.imshow GUI inside isolated-IPC Docker")
+    parser.add_argument("--headless", action="store_true", help="Disable OpenCV X11 window display")
     parser.add_argument("--test-unit", action="store_true", help="Run offline kinematic unit tests")
     parser.add_argument("--benchmark", action="store_true", help="Run offline synthetic AnyGrasp pipeline benchmark")
     args = parser.parse_args()
@@ -3671,7 +3679,7 @@ def main():
         run_benchmark()
         return
 
-    run_pick_loop(target_arg=args.target, calib_path=args.calib, use_vlm=not args.no_vlm, headless=args.headless, force_gui=args.gui)
+    run_pick_loop(target_arg=args.target, calib_path=args.calib, use_vlm=not args.no_vlm, headless=args.headless)
 
 
 if __name__ == "__main__":

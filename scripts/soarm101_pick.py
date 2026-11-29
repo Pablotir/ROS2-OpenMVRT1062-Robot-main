@@ -134,66 +134,11 @@ logger = logging.getLogger("SOARM101Pick")
 HEADLESS = False
 _windows_created = set()
 _last_show_t = 0.0
-_MJPEG_LATEST_JPG: Optional[bytes] = None
-_MJPEG_LOCK = threading.Lock()
-_MJPEG_STARTED = False
 
 
-def _start_mjpeg_server(port: int = 8555) -> None:
-    """Zero-GTK live HUD viewer at http://127.0.0.1:8555 (immune to Docker GDK/MIT-SHM crashes)."""
-    global _MJPEG_STARTED
-    if _MJPEG_STARTED:
-        return
-    _MJPEG_STARTED = True
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    class _MJPEGHandler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path == "/stream":
-                self.send_response(200)
-                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-                self.end_headers()
-                try:
-                    while True:
-                        with _MJPEG_LOCK:
-                            jpg = _MJPEG_LATEST_JPG
-                        if jpg is not None:
-                            self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
-                        time.sleep(0.06)
-                except Exception:
-                    pass
-            else:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html")
-                self.end_headers()
-                self.wfile.write(b"<html><body style='margin:0;background:#111'><img src='/stream' style='max-width:100vw;max-height:100vh'/></body></html>")
-
-        def log_message(self, format, *args):
-            return
-
-    def _serve():
-        try:
-            ThreadingHTTPServer(("0.0.0.0", port), _MJPEGHandler).serve_forever()
-        except Exception:
-            pass
-
-    threading.Thread(target=_serve, daemon=True).start()
-    print(f"🌐 Live MJPEG HUD available in browser at: http://localhost:{port} (GDK-free)")
-
-
-def _setup_native_display(force_cv_gui: bool = False) -> bool:
-    """
-    Inside Docker without --gui, automatically disables GTK cv2.imshow (which causes
-    fatal Gdk-ERROR MIT-SHM aborts without ipc: host) and serves a crash-proof MJPEG HUD.
-    """
+def _setup_native_display() -> bool:
+    """Authorize X11 and open native CV display window on Jetson monitor if available."""
     global HEADLESS
-    _start_mjpeg_server()
-
-    if os.path.exists("/.dockerenv") and not force_cv_gui:
-        HEADLESS = True
-        print("🛡️  Docker detected: GTK cv2.imshow disabled to guarantee zero Gdk-ERROR crashes.")
-        print("   👉 View live camera feed in browser at http://localhost:8555 (or pass --gui after `docker compose up -d`).")
-        return False
     cur_auth = os.environ.get("XAUTHORITY", "")
     if not cur_auth or not os.path.exists(cur_auth):
         candidates = [
@@ -268,27 +213,18 @@ def _setup_native_display(force_cv_gui: bool = False) -> bool:
     return False
 
 
-def _init_display_mode(force_cv_gui: bool = False) -> None:
-    _setup_native_display(force_cv_gui=force_cv_gui)
+def _init_display_mode() -> None:
+    _setup_native_display()
 
 
 def _show_frame(name: str, img: np.ndarray) -> None:
-    global HEADLESS, _last_show_t, _MJPEG_LATEST_JPG
-    if img is None or img.size == 0:
+    global HEADLESS, _last_show_t
+    if HEADLESS or img is None or img.size == 0:
         return
     now = time.time()
-    if (now - _last_show_t) < 0.066:  # Cap redraws to ~15 Hz
+    if (now - _last_show_t) < 0.066:  # Cap X11 redraws to ~15 Hz to reduce GDK/SHM pressure
         return
     _last_show_t = now
-    try:
-        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-        if ok:
-            with _MJPEG_LOCK:
-                _MJPEG_LATEST_JPG = buf.tobytes()
-    except Exception:
-        pass
-    if HEADLESS:
-        return
     try:
         if name not in _windows_created:
             cv2.namedWindow(name, cv2.WINDOW_AUTOSIZE)
@@ -1170,12 +1106,12 @@ _BASE_OBJECT_NOUNS = [
 ]
 
 
-def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[Tuple[str, str, str, float]]]:
+def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[str]]:
     """
-    Splits any user phrase into:
+    Splits any user phrase (e.g. 'bottle with cap removed', 'crushed bottle',
+    'folded red towel', 'sparkly glittery mug', 'wooden block') into:
       1. base_noun: single object class for fast YOLO-World detection
-      2. checks:    list of (label, pos_question, neg_question, min_margin) tuples
-                    for bias-free contrastive Yes/No verification in SmolVLM2.
+      2. checks:    list of atomic Yes/No conditions for VLM verification
     """
     desc_low = target_desc.strip().lower()
     words = [w.strip(".,!?;:'\"") for w in desc_low.split() if w.strip(".,!?;:'\"")]
@@ -1188,51 +1124,21 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[Tuple[st
     if base_noun is None:
         base_noun = words[-1] if words else "object"
 
-    checks: List[Tuple[str, str, str, float]] = [
-        (base_noun,
-         f"Is the main object in this crop a {base_noun}?",
-         f"Is the main object in this crop something other than a {base_noun}?",
-         -0.05)  # YOLO-World already confirmed base class; tolerate slight gripper occlusion
-    ]
+    checks = [f"Is the main object a {base_noun}?"]
 
     if any(p in desc_low for p in ("cap removed", "no cap", "without cap", "without a cap", "cap off", "uncapped")):
-        checks.append((
-            "cap_removed",
-            f"Is the {base_noun}'s cap completely missing (open uncapped top with no lid)?",
-            f"Does the {base_noun} still have a cap or lid screwed onto its top?",
-            0.08,
-        ))
+        checks.append(f"Is the {base_noun} missing its cap (open top with no lid)?")
     elif any(p in desc_low for p in ("cap on", "with cap", "with a cap", "capped")):
-        checks.append((
-            "cap_on",
-            f"Does the {base_noun} have a cap or lid screwed onto its top?",
-            f"Is the {base_noun}'s cap missing (open uncapped top)?",
-            0.08,
-        ))
+        checks.append(f"Does the {base_noun} have a cap screwed on?")
 
     if any(p in desc_low for p in ("crushed", "squished", "dented", "crumpled")):
-        checks.append((
-            "crushed",
-            f"Is this {base_noun} visibly crushed, dented, bent, or crumpled?",
-            f"Is this {base_noun} smooth, rigid, and uncrushed?",
-            0.08,
-        ))
+        checks.append(f"Is the {base_noun} dented, crushed, bent, or crumpled?")
 
     if any(p in desc_low for p in ("folded", "creased")):
-        checks.append((
-            "folded",
-            f"Is this {base_noun} folded or creased over itself?",
-            f"Is this {base_noun} laid flat and unfolded?",
-            0.08,
-        ))
+        checks.append(f"Is the {base_noun} folded or creased?")
 
     if any(p in desc_low for p in ("sparkly", "glittery", "glitter", "shiny", "metallic")):
-        checks.append((
-            "sparkly",
-            f"Does this {base_noun} have a sparkly, glittery, or shiny surface?",
-            f"Does this {base_noun} have a dull, matte, non-sparkly surface?",
-            0.08,
-        ))
+        checks.append(f"Does the {base_noun} look sparkly, glittery, or shiny?")
 
     handled = set(_BASE_OBJECT_NOUNS) | {
         "with", "a", "an", "the", "that", "has", "been", "is", "are", "of",
@@ -1241,12 +1147,7 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[Tuple[st
         "sparkly", "glittery", "glitter", "shiny", "metallic", "looks", "look",
     }
     for attr in [w for w in words if w not in handled]:
-        checks.append((
-            attr,
-            f"Does this {base_noun} look {attr}?",
-            f"Does this {base_noun} look NOT {attr}?",
-            0.05,
-        ))
+        checks.append(f"Does the {base_noun} have the attribute '{attr}'?")
 
     return base_noun, checks
 
@@ -1378,20 +1279,19 @@ class SmolVLM2Verifier:
         pil_img = PILImage.fromarray(rgb)
 
         prompts = []
-        for _, q_pos, q_neg, _ in checks:
-            for q in (q_pos, q_neg):
-                messages = [{
-                    "role": "user",
-                    "content": [
-                        {"type": "image"},
-                        {"type": "text", "text": f"Ignore any white robotic gripper in the foreground. Look closely at the target object. {q} Answer with Yes or No."}
-                    ],
-                }]
-                prompts.append(self.processor.apply_chat_template(messages, add_generation_prompt=True))
+        for q in checks:
+            messages = [{
+                "role": "user",
+                "content": [
+                    {"type": "image"},
+                    {"type": "text", "text": f"Ignore any white robotic gripper in the foreground. Look closely at the target object. {q} Answer with Yes or No."}
+                ],
+            }]
+            prompts.append(self.processor.apply_chat_template(messages, add_generation_prompt=True))
 
         raw_inputs = self.processor(
             text=prompts,
-            images=[[pil_img] for _ in prompts],
+            images=[[pil_img] for _ in checks],
             padding=True,
             return_tensors="pt",
         )
@@ -1405,24 +1305,21 @@ class SmolVLM2Verifier:
         t0 = time.perf_counter()
         with torch.inference_mode():
             outputs = self.model(**inputs)
-        last_logits = outputs.logits[:, -1, :].float()  # (2*len(checks), vocab)
+        last_logits = outputs.logits[:, -1, :].float()  # (B, vocab)
         dt_ms = (time.perf_counter() - t0) * 1000.0
 
         verdicts = []
         parts = []
-        for i, (lbl, _, _, min_margin) in enumerate(checks):
-            pos_yes = float(torch.softmax(torch.tensor([
-                torch.max(last_logits[2 * i, self._yes_ids]).item(),
-                torch.max(last_logits[2 * i, self._no_ids]).item(),
-            ]), dim=0)[0].item())
-            neg_yes = float(torch.softmax(torch.tensor([
-                torch.max(last_logits[2 * i + 1, self._yes_ids]).item(),
-                torch.max(last_logits[2 * i + 1, self._no_ids]).item(),
-            ]), dim=0)[0].item())
-            margin = pos_yes - neg_yes
-            ok = margin >= min_margin
+        for i in range(len(checks)):
+            yes_l = torch.max(last_logits[i, self._yes_ids]).item()
+            no_l = torch.max(last_logits[i, self._no_ids]).item()
+            probs = torch.softmax(torch.tensor([yes_l, no_l]), dim=0)
+            p_yes = float(probs[0].item())
+            # Check 1 (base object) already passed YOLO-World; use 0.40 so gripper occlusion doesn't falsely reject
+            thresh = 0.40 if i == 0 else 0.50
+            ok = p_yes >= thresh
             verdicts.append(ok)
-            parts.append(f"{lbl}:{'YES' if ok else 'NO'} (pos={pos_yes * 100:.0f}% vs neg={neg_yes * 100:.0f}%)")
+            parts.append(f"{i + 1}:{'YES' if ok else 'NO'} {p_yes * 100:.0f}%")
 
         summary = " | ".join(parts)
         print(f"   🧠 SmolVLM2 ({dt_ms:.0f} ms): [{summary}]")
@@ -3178,14 +3075,13 @@ def run_benchmark():
 # ═══════════════════════════════════════════════════════════════════════════════
 # Automatic Option 4 Pick-and-Place Loop
 # ═══════════════════════════════════════════════════════════════════════════════
-def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = None, use_vlm: bool = True, headless: bool = False, force_cv_gui: bool = False):
+def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = None, use_vlm: bool = True, headless: bool = False):
     global T_CAM_WRIST, TARGET_DESC, YOLO_CLASS_ID, TARGET_CLASS_IDS, _VLM_VERIFIER, HEADLESS
 
     if headless:
         HEADLESS = True
-        _start_mjpeg_server()
     else:
-        _init_display_mode(force_cv_gui=force_cv_gui)
+        _init_display_mode()
     print("🚀 Initialising SO-ARM101 RealSense D405 + AnyGrasp Pick-and-Place Pipeline...")
 
     T_CAM_WRIST = load_hand_eye_calibration(calib_path, strict=False)
@@ -3725,8 +3621,7 @@ def main():
     parser.add_argument("--calib", type=str, default=None, help="Path to hand_eye_calibration.yaml")
     parser.add_argument("--setup-smolvlm", action="store_true", help="Permanently download & cache SmolVLM2-500M-Video-Instruct")
     parser.add_argument("--no-vlm", action="store_true", help="Disable SmolVLM2 Stage 0 attribute verification")
-    parser.add_argument("--headless", action="store_true", help="Disable OpenCV X11 window display (MJPEG stream still active at :8555)")
-    parser.add_argument("--gui", action="store_true", help="Force native OpenCV X11 popup inside Docker (requires ipc: host)")
+    parser.add_argument("--headless", action="store_true", help="Disable OpenCV X11 window display (avoids Docker MIT-SHM)")
     parser.add_argument("--test-unit", action="store_true", help="Run offline kinematic unit tests")
     parser.add_argument("--benchmark", action="store_true", help="Run offline synthetic AnyGrasp pipeline benchmark")
     args = parser.parse_args()
@@ -3741,7 +3636,7 @@ def main():
         run_benchmark()
         return
 
-    run_pick_loop(target_arg=args.target, calib_path=args.calib, use_vlm=not args.no_vlm, headless=args.headless, force_cv_gui=args.gui)
+    run_pick_loop(target_arg=args.target, calib_path=args.calib, use_vlm=not args.no_vlm, headless=args.headless)
 
 
 if __name__ == "__main__":

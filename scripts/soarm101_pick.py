@@ -213,7 +213,13 @@ def _setup_native_display() -> bool:
     return False
 
 
-def _init_display_mode() -> None:
+def _init_display_mode(force_gui: bool = False) -> None:
+    global HEADLESS
+    if not force_gui and os.path.exists("/.dockerenv") and os.environ.get("IPC_HOST") != "1":
+        HEADLESS = True
+        print("ℹ️  Running headless inside isolated-IPC Docker (prevents GDK MIT-SHM crash).")
+        print("👉 Pass --gui to force cv2.imshow, or restart container once with: docker compose down && docker compose up -d")
+        return
     _setup_native_display()
 
 
@@ -1106,12 +1112,13 @@ _BASE_OBJECT_NOUNS = [
 ]
 
 
-def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[str]]:
+def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[Tuple[str, Optional[str]]]]:
     """
-    Splits any user phrase (e.g. 'bottle with cap removed', 'crushed bottle',
-    'folded red towel', 'sparkly glittery mug', 'wooden block') into:
+    Splits any user phrase into:
       1. base_noun: single object class for fast YOLO-World detection
-      2. checks:    list of atomic Yes/No conditions for VLM verification
+      2. checks:    list of (positive_question, optional_opposite_question) pairs.
+                    When an opposite question is present, the check passes only if
+                    P_yes(positive) > P_yes(opposite), cancelling out 'Yes' bias.
     """
     desc_low = target_desc.strip().lower()
     words = [w.strip(".,!?;:'\"") for w in desc_low.split() if w.strip(".,!?;:'\"")]
@@ -1124,21 +1131,30 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[str]]:
     if base_noun is None:
         base_noun = words[-1] if words else "object"
 
-    checks = [f"Is the main object a {base_noun}?"]
+    checks: List[Tuple[str, Optional[str]]] = [(f"Is the main object a {base_noun}?", None)]
 
     if any(p in desc_low for p in ("cap removed", "no cap", "without cap", "without a cap", "cap off", "uncapped")):
-        checks.append(f"Is the {base_noun} missing its cap (open top with no lid)?")
+        checks.append((
+            f"Is the {base_noun} missing its cap (open top with no lid)?",
+            f"Does the {base_noun} have a cap screwed onto the top?",
+        ))
     elif any(p in desc_low for p in ("cap on", "with cap", "with a cap", "capped")):
-        checks.append(f"Does the {base_noun} have a cap screwed on?")
+        checks.append((
+            f"Does the {base_noun} have a cap screwed onto the top?",
+            f"Is the {base_noun} missing its cap (open top with no lid)?",
+        ))
 
     if any(p in desc_low for p in ("crushed", "squished", "dented", "crumpled")):
-        checks.append(f"Is the {base_noun} dented, crushed, bent, or crumpled?")
+        checks.append((
+            f"Is the {base_noun} crushed, dented, bent, or crumpled?",
+            f"Is the {base_noun} smooth, round, and uncrushed?",
+        ))
 
     if any(p in desc_low for p in ("folded", "creased")):
-        checks.append(f"Is the {base_noun} folded or creased?")
+        checks.append((f"Is the {base_noun} folded or creased?", None))
 
     if any(p in desc_low for p in ("sparkly", "glittery", "glitter", "shiny", "metallic")):
-        checks.append(f"Does the {base_noun} look sparkly, glittery, or shiny?")
+        checks.append((f"Does the {base_noun} look sparkly, glittery, or shiny?", None))
 
     handled = set(_BASE_OBJECT_NOUNS) | {
         "with", "a", "an", "the", "that", "has", "been", "is", "are", "of",
@@ -1147,7 +1163,7 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[str]]:
         "sparkly", "glittery", "glitter", "shiny", "metallic", "looks", "look",
     }
     for attr in [w for w in words if w not in handled]:
-        checks.append(f"Does the {base_noun} have the attribute '{attr}'?")
+        checks.append((f"Does the {base_noun} have the attribute '{attr}'?", None))
 
     return base_noun, checks
 
@@ -1278,8 +1294,19 @@ class SmolVLM2Verifier:
         rgb = cv2.cvtColor(proc_crop, cv2.COLOR_BGR2RGB)
         pil_img = PILImage.fromarray(rgb)
 
+        flat_questions: List[str] = []
+        check_spans: List[Tuple[int, Optional[int]]] = []
+        for pos_q, neg_q in checks:
+            pos_idx = len(flat_questions)
+            flat_questions.append(pos_q)
+            neg_idx = None
+            if neg_q is not None:
+                neg_idx = len(flat_questions)
+                flat_questions.append(neg_q)
+            check_spans.append((pos_idx, neg_idx))
+
         prompts = []
-        for q in checks:
+        for q in flat_questions:
             messages = [{
                 "role": "user",
                 "content": [
@@ -1291,7 +1318,7 @@ class SmolVLM2Verifier:
 
         raw_inputs = self.processor(
             text=prompts,
-            images=[[pil_img] for _ in checks],
+            images=[[pil_img] for _ in flat_questions],
             padding=True,
             return_tensors="pt",
         )
@@ -1308,18 +1335,25 @@ class SmolVLM2Verifier:
         last_logits = outputs.logits[:, -1, :].float()  # (B, vocab)
         dt_ms = (time.perf_counter() - t0) * 1000.0
 
+        def _p_yes(row_idx: int) -> float:
+            yes_l = torch.max(last_logits[row_idx, self._yes_ids]).item()
+            no_l = torch.max(last_logits[row_idx, self._no_ids]).item()
+            return float(torch.softmax(torch.tensor([yes_l, no_l]), dim=0)[0].item())
+
         verdicts = []
         parts = []
-        for i in range(len(checks)):
-            yes_l = torch.max(last_logits[i, self._yes_ids]).item()
-            no_l = torch.max(last_logits[i, self._no_ids]).item()
-            probs = torch.softmax(torch.tensor([yes_l, no_l]), dim=0)
-            p_yes = float(probs[0].item())
-            # Check 1 (base object) already passed YOLO-World; use 0.40 so gripper occlusion doesn't falsely reject
-            thresh = 0.40 if i == 0 else 0.50
-            ok = p_yes >= thresh
-            verdicts.append(ok)
-            parts.append(f"{i + 1}:{'YES' if ok else 'NO'} {p_yes * 100:.0f}%")
+        for i, (pos_idx, neg_idx) in enumerate(check_spans):
+            p_pos = _p_yes(pos_idx)
+            if neg_idx is not None:
+                p_neg = _p_yes(neg_idx)
+                ok = (p_pos > p_neg) and (p_pos >= 0.50)
+                verdicts.append(ok)
+                parts.append(f"{i + 1}:{'YES' if ok else 'NO'} ({p_pos * 100:.0f}% vs {p_neg * 100:.0f}%)")
+            else:
+                thresh = 0.40 if i == 0 else 0.50
+                ok = p_pos >= thresh
+                verdicts.append(ok)
+                parts.append(f"{i + 1}:{'YES' if ok else 'NO'} {p_pos * 100:.0f}%")
 
         summary = " | ".join(parts)
         print(f"   🧠 SmolVLM2 ({dt_ms:.0f} ms): [{summary}]")
@@ -3075,13 +3109,13 @@ def run_benchmark():
 # ═══════════════════════════════════════════════════════════════════════════════
 # Automatic Option 4 Pick-and-Place Loop
 # ═══════════════════════════════════════════════════════════════════════════════
-def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = None, use_vlm: bool = True, headless: bool = False):
+def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = None, use_vlm: bool = True, headless: bool = False, force_gui: bool = False):
     global T_CAM_WRIST, TARGET_DESC, YOLO_CLASS_ID, TARGET_CLASS_IDS, _VLM_VERIFIER, HEADLESS
 
     if headless:
         HEADLESS = True
     else:
-        _init_display_mode()
+        _init_display_mode(force_gui=force_gui)
     print("🚀 Initialising SO-ARM101 RealSense D405 + AnyGrasp Pick-and-Place Pipeline...")
 
     T_CAM_WRIST = load_hand_eye_calibration(calib_path, strict=False)
@@ -3622,6 +3656,7 @@ def main():
     parser.add_argument("--setup-smolvlm", action="store_true", help="Permanently download & cache SmolVLM2-500M-Video-Instruct")
     parser.add_argument("--no-vlm", action="store_true", help="Disable SmolVLM2 Stage 0 attribute verification")
     parser.add_argument("--headless", action="store_true", help="Disable OpenCV X11 window display (avoids Docker MIT-SHM)")
+    parser.add_argument("--gui", action="store_true", help="Force native cv2.imshow GUI inside isolated-IPC Docker")
     parser.add_argument("--test-unit", action="store_true", help="Run offline kinematic unit tests")
     parser.add_argument("--benchmark", action="store_true", help="Run offline synthetic AnyGrasp pipeline benchmark")
     args = parser.parse_args()
@@ -3636,7 +3671,7 @@ def main():
         run_benchmark()
         return
 
-    run_pick_loop(target_arg=args.target, calib_path=args.calib, use_vlm=not args.no_vlm, headless=args.headless)
+    run_pick_loop(target_arg=args.target, calib_path=args.calib, use_vlm=not args.no_vlm, headless=args.headless, force_gui=args.gui)
 
 
 if __name__ == "__main__":

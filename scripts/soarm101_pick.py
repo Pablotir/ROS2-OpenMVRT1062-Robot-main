@@ -1334,6 +1334,13 @@ class SmolVLM2Verifier:
                     ids.append(enc[0])
         return ids
 
+    @staticmethod
+    def _wrap_yes_no_question(question: str) -> str:
+        return (
+            "Ignore any white robotic gripper in the foreground. "
+            f"Look closely at the target object. {question} Answer with Yes or No."
+        )
+
     def verify(self, crop_bgr: np.ndarray, target_desc: str, log_shape: bool = False,
                describe: bool = False) -> Tuple[bool, Dict[str, Any]]:
         if self.model is None or self.processor is None:
@@ -1342,27 +1349,39 @@ class SmolVLM2Verifier:
         from PIL import Image as PILImage
         _, checks = extract_base_object_and_checks(target_desc)
 
+        orig_h, orig_w = crop_bgr.shape[:2]
+        raw_luma = float(np.mean(crop_bgr))
+        low_light_applied = raw_luma < 115.0
         proc_crop = _enhance_low_light(crop_bgr)
         ch, cw = proc_crop.shape[:2]
         if max(ch, cw) > 512:
             s = 512.0 / float(max(ch, cw))
             proc_crop = cv2.resize(proc_crop, (max(32, int(cw * s)), max(32, int(ch * s))), interpolation=cv2.INTER_AREA)
+        vlm_h, vlm_w = proc_crop.shape[:2]
         rgb = cv2.cvtColor(proc_crop, cv2.COLOR_BGR2RGB)
         pil_img = PILImage.fromarray(rgb)
 
+        if not log_shape:
+            print(
+                f"\n🔎 [STEP: Stage 0 — SmolVLM2 Verification] target='{target_desc}' | "
+                f"crop={orig_w}x{orig_h} -> vlm_input={vlm_w}x{vlm_h} | "
+                f"luma={raw_luma:.1f} (low_light_boost={'ON' if low_light_applied else 'OFF'})"
+            )
+
         # Optional uncapped free-text description for research data collection & error analysis
         description_text = None
+        describe_prompt_text = (
+            "Ignore any white robotic gripper in the foreground. In one short, factual sentence "
+            "without repeating yourself, describe the main object: its item type, color/label, "
+            "shape condition, and whether its top has a cap/lid or is open/uncapped."
+        )
         describe_ms = 0.0
         if describe and not log_shape:
             desc_msg = [{
                 "role": "user",
                 "content": [
                     {"type": "image"},
-                    {"type": "text", "text": (
-                        "Describe this object in detail: what object is it, its shape/condition "
-                        "(intact, dented, crushed, folded), whether a cap/lid is present or missing "
-                        "and its color, and any foreground occlusions."
-                    )},
+                    {"type": "text", "text": describe_prompt_text},
                 ],
             }]
             desc_prompt = self.processor.apply_chat_template(desc_msg, add_generation_prompt=True)
@@ -1377,26 +1396,31 @@ class SmolVLM2Verifier:
             gen_ids = out_ids[:, desc_in["input_ids"].shape[1]:]
             description_text = self.processor.batch_decode(gen_ids, skip_special_tokens=True)[0].strip()
             describe_ms = (time.perf_counter() - td0) * 1000.0
-            print(f"   📝 SmolVLM2 Uncapped Description ({describe_ms:.0f} ms):\n      {description_text}")
+            print(f"   📍 [STEP: Stage 0a — Uncapped SmolVLM2 Description ({describe_ms:.0f} ms, max_new_tokens=512)]")
+            print(f"      Prompt   : {describe_prompt_text}")
+            print(f"      Response : {description_text}")
 
         flat_questions: List[str] = []
+        flat_wrapped: List[str] = []
         check_spans: List[Tuple[int, Optional[int]]] = []
         for pos_q, neg_q in checks:
             pos_idx = len(flat_questions)
             flat_questions.append(pos_q)
+            flat_wrapped.append(self._wrap_yes_no_question(pos_q))
             neg_idx = None
             if neg_q is not None:
                 neg_idx = len(flat_questions)
                 flat_questions.append(neg_q)
+                flat_wrapped.append(self._wrap_yes_no_question(neg_q))
             check_spans.append((pos_idx, neg_idx))
 
         prompts = []
-        for q in flat_questions:
+        for wrapped_q in flat_wrapped:
             messages = [{
                 "role": "user",
                 "content": [
                     {"type": "image"},
-                    {"type": "text", "text": f"Ignore any white robotic gripper in the foreground. Look closely at the target object. {q} Answer with Yes or No."}
+                    {"type": "text", "text": wrapped_q}
                 ],
             }]
             prompts.append(self.processor.apply_chat_template(messages, add_generation_prompt=True))
@@ -1412,7 +1436,7 @@ class SmolVLM2Verifier:
             for k, v in raw_inputs.items()
         }
         if log_shape and "pixel_values" in inputs:
-            print(f"   📐 SmolVLM2 pixel_values shape: {tuple(inputs['pixel_values'].shape)}")
+            print(f"   📐 [Warmup] SmolVLM2 pixel_values shape: {tuple(inputs['pixel_values'].shape)}")
 
         t0 = time.perf_counter()
         with torch.inference_mode():
@@ -1420,38 +1444,68 @@ class SmolVLM2Verifier:
         last_logits = outputs.logits[:, -1, :].float()  # (B, vocab)
         dt_ms = (time.perf_counter() - t0) * 1000.0
 
-        def _p_yes(row_idx: int) -> float:
-            yes_l = torch.max(last_logits[row_idx, self._yes_ids]).item()
-            no_l = torch.max(last_logits[row_idx, self._no_ids]).item()
-            return float(torch.softmax(torch.tensor([yes_l, no_l]), dim=0)[0].item())
+        def _logit_stats(row_idx: int) -> Tuple[float, float, float]:
+            yes_l = float(torch.max(last_logits[row_idx, self._yes_ids]).item())
+            no_l = float(torch.max(last_logits[row_idx, self._no_ids]).item())
+            p_yes = float(torch.softmax(torch.tensor([yes_l, no_l]), dim=0)[0].item())
+            return p_yes, yes_l, no_l
 
         verdicts = []
         parts = []
         check_scores = []
+        if not log_shape:
+            print(f"   📍 [STEP: Stage 0b — Batched Yes/No Logit Gate ({dt_ms:.0f} ms)]")
+            print(f"      Wrapper  : {self._wrap_yes_no_question('<Q>')}")
         for i, (pos_idx, neg_idx) in enumerate(check_spans):
-            p_pos = _p_yes(pos_idx)
+            p_pos, pos_yl, pos_nl = _logit_stats(pos_idx)
             if neg_idx is not None:
-                p_neg = _p_yes(neg_idx)
+                p_neg, neg_yl, neg_nl = _logit_stats(neg_idx)
                 ok = (p_pos > p_neg) and (p_pos >= 0.50)
                 verdicts.append(ok)
                 parts.append(f"{i + 1}:{'YES' if ok else 'NO'} ({p_pos * 100:.0f}% vs {p_neg * 100:.0f}%)")
-                check_scores.append({"check": i + 1, "pos_q": checks[i][0], "neg_q": checks[i][1], "p_pos": round(p_pos, 4), "p_neg": round(p_neg, 4), "passed": ok})
+                if not log_shape:
+                    print(f"      Check #{i + 1} (+) Prompt : {checks[i][0]}")
+                    print(f"                  Score  : P(Yes)={p_pos * 100:.1f}% (logits: yes={pos_yl:+.2f}, no={pos_nl:+.2f})")
+                    print(f"      Check #{i + 1} (-) Prompt : {checks[i][1]}")
+                    print(f"                  Score  : P(Yes)={p_neg * 100:.1f}% (logits: yes={neg_yl:+.2f}, no={neg_nl:+.2f}) -> {'PASS' if ok else 'FAIL'} (need + > - & >=50%)")
+                check_scores.append({
+                    "check": i + 1, "pos_q": checks[i][0], "pos_prompt": flat_wrapped[pos_idx],
+                    "neg_q": checks[i][1], "neg_prompt": flat_wrapped[neg_idx],
+                    "p_pos": round(p_pos, 4), "pos_yes_logit": round(pos_yl, 4), "pos_no_logit": round(pos_nl, 4),
+                    "p_neg": round(p_neg, 4), "neg_yes_logit": round(neg_yl, 4), "neg_no_logit": round(neg_nl, 4),
+                    "passed": ok,
+                })
             else:
                 thresh = 0.40 if i == 0 else 0.50
                 ok = p_pos >= thresh
                 verdicts.append(ok)
                 parts.append(f"{i + 1}:{'YES' if ok else 'NO'} {p_pos * 100:.0f}%")
-                check_scores.append({"check": i + 1, "pos_q": checks[i][0], "neg_q": None, "p_pos": round(p_pos, 4), "p_neg": None, "passed": ok})
+                if not log_shape:
+                    print(f"      Check #{i + 1} Prompt     : {checks[i][0]}")
+                    print(f"                  Score  : P(Yes)={p_pos * 100:.1f}% (logits: yes={pos_yl:+.2f}, no={pos_nl:+.2f}) -> {'PASS' if ok else 'FAIL'} (need >= {thresh * 100:.0f}%)")
+                check_scores.append({
+                    "check": i + 1, "pos_q": checks[i][0], "pos_prompt": flat_wrapped[pos_idx],
+                    "neg_q": None, "neg_prompt": None,
+                    "p_pos": round(p_pos, 4), "pos_yes_logit": round(pos_yl, 4), "pos_no_logit": round(pos_nl, 4),
+                    "p_neg": None, "passed": ok,
+                })
 
         summary = " | ".join(parts)
-        print(f"   🧠 SmolVLM2 ({dt_ms:.0f} ms): [{summary}]")
+        tag = "[Warmup dummy] " if log_shape else ""
+        print(f"   🧠 {tag}SmolVLM2 ({dt_ms:.0f} ms): [{summary}] -> {'ACCEPTED' if all(verdicts) else 'REJECTED'}")
         return all(verdicts), {
             "passed": all(verdicts),
             "summary": summary,
             "vlm_ms": round(dt_ms, 2),
             "describe_ms": round(describe_ms, 2),
+            "describe_prompt": describe_prompt_text if (describe and not log_shape) else None,
             "description": description_text,
+            "crop_orig_wh": [orig_w, orig_h],
+            "crop_vlm_wh": [vlm_w, vlm_h],
+            "crop_mean_luma": round(raw_luma, 2),
+            "low_light_boost": low_light_applied,
             "checks": check_scores,
+            "_vlm_input_bgr": proc_crop,
         }
 
 
@@ -1474,14 +1528,25 @@ class ResearchTrialLogger:
         if not self.enabled:
             return
         self.trial_idx += 1
-        record["trial_id"] = self.trial_idx
-        record["timestamp"] = time.time()
+        rec = dict(record)
+        rec["trial_id"] = self.trial_idx
+        rec["timestamp"] = time.time()
+        vlm_in_bgr = None
+        if isinstance(rec.get("vlm"), dict):
+            vlm_clean = dict(rec["vlm"])
+            vlm_in_bgr = vlm_clean.pop("_vlm_input_bgr", None)
+            rec["vlm"] = vlm_clean
         if crop_bgr is not None and crop_bgr.size > 0:
             crop_file = f"trial_{self.trial_idx:04d}.jpg"
             cv2.imwrite(os.path.join(self.crops_dir, crop_file), crop_bgr)
-            record["crop_file"] = crop_file
+            rec["crop_file"] = crop_file
+        if vlm_in_bgr is not None and vlm_in_bgr.size > 0:
+            vlm_file = f"trial_{self.trial_idx:04d}_vlm.jpg"
+            cv2.imwrite(os.path.join(self.crops_dir, vlm_file), vlm_in_bgr)
+            rec["vlm_crop_file"] = vlm_file
         with open(self.jsonl_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, default=str) + "\n")
+            f.write(json.dumps(rec, default=str) + "\n")
+        print(f"   💾 [Research Log] Trial #{self.trial_idx} ({rec.get('outcome', '?')}) saved -> {rec.get('vlm_crop_file') or rec.get('crop_file', 'no_img')}")
 
 
 def setup_smolvlm2():
@@ -3297,6 +3362,10 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
         TARGET_CLASS_IDS = list(range(len(query_variants)))
         YOLO_CLASS_ID = 0
         print(f"   🌍 YOLO-World base='{base_noun}' synonyms={query_variants} | SmolVLM2 checks={len(vlm_checks)}")
+        for ci, (pq, nq) in enumerate(vlm_checks, 1):
+            print(f"      Check #{ci} (+) : {pq}")
+            if nq is not None:
+                print(f"      Check #{ci} (-) : {nq}")
     else:
         TARGET_CLASS_IDS = [YOLO_CLASS_ID]
         print(f"   🎯 Standard YOLO targeting class {YOLO_CLASS_ID} ('{TARGET_DESC}')")
@@ -3531,6 +3600,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                 rej_base = depth_to_arm_target(rej_cam, robot, penetration_mm=0.0, verbose=False) if rej_cam is not None else None
                 if rej_base is not None and rej_base[2] <= -110.0:
                     rejection_cache.add(rej_base, reason=TARGET_DESC)
+                print("⛔ [STEP: Stage 0 Decision] REJECTED by SmolVLM2 — caching 3D location & resuming SEARCHING.")
                 research_log.log_trial({
                     "target_desc": TARGET_DESC, "bbox": [x1, y1, x2, y2], "outcome": "REJECTED_VLM",
                     "rej_base_mm": list(rej_base) if rej_base else None, "vlm": vlm_meta,
@@ -3540,12 +3610,16 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                 continue
 
             # Step 1: Visual servoing alignment in scan posture
-            print(f"🎯 Aligning arm to {TARGET_DESC} (scan pose)...")
+            print(f"\n🎯 [STEP: Stage 1 — Visual Servoing Alignment] Aligning arm to '{TARGET_DESC}' (scan pose)...")
             tracker = ObjectTracker()
             tracker.lock_on(color, x1, y1, x2, y2)
             aligned, final_pixel = align_arm(robot, cap, model, tracker)
             if not aligned or final_pixel is None:
-                print("❌ Alignment failed — restarting search")
+                print("❌ [STEP: Stage 1 Failed] Alignment failed — restarting search")
+                research_log.log_trial({
+                    "target_desc": TARGET_DESC, "bbox": [x1, y1, x2, y2], "outcome": "ALIGN_FAILED",
+                    "vlm": vlm_meta,
+                }, crop_bgr=crop)
                 smooth_move(robot, START_POS, step_size=2.0, step_delay=0.03)
                 STATE = "SEARCHING"
                 continue
@@ -3585,6 +3659,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
 
             # Tier 2: 3-Stage Zero-Shot 6-DoF AnyGrasp Pipeline
             if USE_TIER2_ANYGRASP:
+                print("\n🧮 [STEP: Stage 2a — 6-DoF AnyGrasp Synthesis & Analytical IK]")
                 try:
                     anygrasp_j, anygrasp_plan = execute_tier2_anygrasp(
                         robot=robot, cap=cap, locked_bbox=(x1_a, y1_a, x2_a, y2_a), target_desc=TARGET_DESC, seg_mask=seg_mask
@@ -3598,14 +3673,16 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                         if best_g is not None:
                             final_target = (float(best_g[0, 3]), float(best_g[1, 3]), float(best_g[2, 3]), anygrasp_plan.get("delta_lat_mm", 0.0))
                         dur = anygrasp_plan["latencies_ms"].get("Total Grasp Pipeline", 0.0)
-                        print(f"✅ [TIER 2 ANYGRASP] Optimal grasp solved in {dur:.1f} ms!")
+                        print(f"✅ [STEP: Stage 2a Solved] Optimal AnyGrasp pose solved in {dur:.1f} ms!")
                     else:
-                        print("⚠️ [TIER 2 ANYGRASP] No feasible solution — falling back to legacy Tier 2...")
+                        print("⚠️ [STEP: Stage 2b Fallback] AnyGrasp infeasible — falling back to Legacy Tier 2...")
                 except Exception as e:
-                    print(f"⚠️ [TIER 2 ANYGRASP] Error: {e} — falling back to legacy Tier 2...")
+                    print(f"⚠️ [STEP: Stage 2b Fallback] AnyGrasp error: {e} — falling back to Legacy Tier 2...")
 
             # Legacy Tier 2 Fallback (only if AnyGrasp did not solve)
             if grab_pos is None:
+                if not USE_TIER2_ANYGRASP:
+                    print("\n🧮 [STEP: Stage 2b — Legacy Tier 2 Grasp Synthesis]")
                 depth_raw, d_scale = cap.get_raw_depth()
                 sizing = size_up_object(color_aligned, seg_mask, (x1_a, y1_a, x2_a, y2_a), depth_mm=280.0, target_desc=TARGET_DESC, depth_frame=depth_raw, depth_scale=d_scale)
                 is_lying = abs(sizing.get("tilt_deg", 0.0)) >= 40.0
@@ -3717,7 +3794,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
             }, crop_bgr=crop)
 
             if final_target is not None:
-                print(f"   🎯 Grasp Target: X={final_target[0]:+.0f}mm Y={final_target[1]:+.0f}mm Z={final_target[2]:+.0f}mm | Pitch={target_pitch:.1f}° Roll={target_roll:.1f}°")
+                print(f"\n🎯 [STEP: Stage 3 — Arm Execution] Grasp Target: X={final_target[0]:+.0f}mm Y={final_target[1]:+.0f}mm Z={final_target[2]:+.0f}mm | Pitch={target_pitch:.1f}° Roll={target_roll:.1f}°")
 
             # Full Automatic Lunge & Grab
             print("\n🦾 APPROACHING (jaws wide open)...")

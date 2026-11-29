@@ -101,7 +101,7 @@ RUN pip3 install --no-cache-dir -i https://pypi.org/simple "setuptools<70.0.0" "
 
 # ── Install Ultralytics & SmolVLM2 Transformers (Keep NumPy 1.x ABI) ───────────
 RUN pip3 install --no-cache-dir -i https://pypi.org/simple ultralytics ftfy "git+https://github.com/ultralytics/CLIP.git" && \
-    pip3 install --no-cache-dir -i https://pypi.org/simple "transformers>=4.49.0,<4.52.0" "numpy<2.0.0,>=1.24.4"
+    pip3 install --no-cache-dir -i https://pypi.org/simple "transformers>=4.49.0,<4.52.0" num2words "numpy<2.0.0,>=1.24.4"
 
 # ── Clone external ROS2 packages ──────────────────────────────────────────────
 # realsense-ros 4.58.1 is the exact ROS wrapper for librealsense2 v2.58.3

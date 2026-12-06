@@ -70,6 +70,9 @@ os.environ["MALLOC_TRIM_THRESHOLD_"] = "0"
 os.environ["MALLOC_MMAP_THRESHOLD_"] = "131072"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+if os.path.exists("/.dockerenv") and os.path.isdir("/root/.cache"):
+    os.environ["HF_HOME"] = "/root/.cache/huggingface"
+    os.environ.pop("TRANSFORMERS_CACHE", None)
 
 try:
     import ctypes
@@ -1179,10 +1182,10 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[Tuple[st
             f"the {base_noun} has no cap or lid on top (completely open neck)",
         ))
 
-    if any(p in desc_low for p in ("crushed", "squished", "dented", "crumpled")):
+    if any(p in desc_low for p in ("crushed", "squished", "dented", "crumpled", "deformed", "bent", "smashed", "warped", "flattened", "squashed")):
         checks.append((
-            f"the {base_noun} is crushed, dented, bent, or crumpled",
-            f"the {base_noun} is smooth, round, and uncrushed",
+            f"the {base_noun} is deformed, crushed, dented, or bent",
+            f"the {base_noun} is smooth, intact, and uncrushed",
         ))
 
     if any(p in desc_low for p in ("folded", "creased")):
@@ -1201,7 +1204,8 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[Tuple[st
         "with", "its", "their", "a", "an", "the", "that", "has", "have", "been",
         "is", "are", "of", "on", "in", "for", "to", "and", "but", "very", "really",
         "cap", "removed", "no", "without", "off", "uncapped", "capped", "missing", "lacking",
-        "crushed", "squished", "dented", "crumpled", "folded", "creased",
+        "crushed", "squished", "dented", "crumpled", "deformed", "bent", "smashed", "warped", "flattened", "squashed",
+        "folded", "creased",
         "sparkly", "glittery", "glitter", "shiny", "metallic", "looks", "look",
     }
     remaining = [w for w in pos_words if w not in stopwords]
@@ -1390,18 +1394,29 @@ class SmolVLM2Verifier:
         return cv2.resize(zoom, (new_w, new_h), interpolation=interp)
 
     @staticmethod
-    def _wrap_yes_no_question(question: str) -> str:
+    def _wrap_yes_no_question(question: str, use_dual: bool = False) -> str:
+        if use_dual:
+            return (
+                "Image 1 shows the full object and Image 2 zooms into its top or ends "
+                "(ignore any white robotic gripper). Look closely at Image 1. "
+                f"{question} Answer with Yes or No."
+            )
         return (
-            "Image 1 shows the full object and Image 2 zooms into its top or ends "
-            "(ignore any white robotic gripper). Look closely at Image 1. "
-            f"{question} Answer with Yes or No."
+            "Ignore any white robotic gripper in the foreground. "
+            f"Look closely at the target object. {question} Answer with Yes or No."
         )
 
     @staticmethod
-    def _wrap_ab_choice(opt_a: str, opt_b: str) -> str:
+    def _wrap_ab_choice(opt_a: str, opt_b: str, use_dual: bool = False) -> str:
+        if use_dual:
+            return (
+                "Image 1 shows the full object and Image 2 zooms closely into its top or ends "
+                "(ignore any white robotic gripper). Look carefully at Image 2 for whether a cap or lid is present. "
+                f"Which statement is true? (A) {opt_a}. (B) {opt_b}. Reply with only A or B."
+            )
         return (
-            "Image 1 shows the full object and Image 2 zooms closely into its top or ends "
-            "(ignore any white robotic gripper). Look carefully at Image 2 for whether a cap or lid is present. "
+            "Ignore any white robotic gripper in the foreground. "
+            "Look carefully at the full shape and appearance of the target object. "
             f"Which statement is true? (A) {opt_a}. (B) {opt_b}. Reply with only A or B."
         )
 
@@ -1412,6 +1427,10 @@ class SmolVLM2Verifier:
 
         from PIL import Image as PILImage
         _, checks = extract_base_object_and_checks(target_desc)
+        needs_ends_zoom = any(
+            any(k in (c or "").lower() for k in ("cap", "lid", "open neck", "uncapped", "rim"))
+            for pair in checks for c in pair if c
+        )
 
         orig_h, orig_w = crop_bgr.shape[:2]
         raw_luma = float(np.mean(crop_bgr))
@@ -1422,37 +1441,45 @@ class SmolVLM2Verifier:
             s = 512.0 / float(max(ch, cw))
             proc_crop = cv2.resize(proc_crop, (max(32, int(cw * s)), max(32, int(ch * s))), interpolation=cv2.INTER_AREA)
         vlm_h, vlm_w = proc_crop.shape[:2]
-        zoom_crop = self._build_ends_zoom_crop(proc_crop)
-        zh, zw = zoom_crop.shape[:2]
         pil_img = PILImage.fromarray(cv2.cvtColor(proc_crop, cv2.COLOR_BGR2RGB))
-        pil_zoom = PILImage.fromarray(cv2.cvtColor(zoom_crop, cv2.COLOR_BGR2RGB))
+
+        if needs_ends_zoom:
+            zoom_crop = self._build_ends_zoom_crop(proc_crop)
+            zh, zw = zoom_crop.shape[:2]
+            pil_zoom = PILImage.fromarray(cv2.cvtColor(zoom_crop, cv2.COLOR_BGR2RGB))
+            row_images = [pil_img, pil_zoom]
+        else:
+            zoom_crop, zw, zh = None, 0, 0
+            row_images = [pil_img]
 
         if not log_shape:
+            mode_tag = "Dual-View" if needs_ends_zoom else "Full-Body"
+            zoom_info = f", ends_zoom={zw}x{zh}" if needs_ends_zoom else ""
             print(
-                f"\n🔎 [STEP: Stage 0 — SmolVLM2 Dual-View Verification] target='{target_desc}' | "
-                f"crop={orig_w}x{orig_h} -> full={vlm_w}x{vlm_h}, ends_zoom={zw}x{zh} | "
+                f"\n🔎 [STEP: Stage 0 — SmolVLM2 {mode_tag} Verification] target='{target_desc}' | "
+                f"crop={orig_w}x{orig_h} -> full={vlm_w}x{vlm_h}{zoom_info} | "
                 f"luma={raw_luma:.1f} (low_light_boost={'ON' if low_light_applied else 'OFF'})"
             )
 
         # Optional uncapped free-text description for research data collection & error analysis
         description_text = None
-        describe_prompt_text = (
-            "Image 1 shows the full object and Image 2 zooms into its top or ends (ignore any white robotic gripper). "
-            "In one short sentence without repeating yourself, describe the main object's color, label, "
-            "shape condition, and what is on its top end in Image 2."
-        )
+        if needs_ends_zoom:
+            describe_prompt_text = (
+                "Image 1 shows the full object and Image 2 zooms into its top or ends (ignore any white robotic gripper). "
+                "In one short sentence without repeating yourself, describe the main object's color, label, "
+                "shape condition, and what is on its top end in Image 2."
+            )
+        else:
+            describe_prompt_text = (
+                "Ignore any white robotic gripper in the foreground. In one short sentence without repeating yourself, "
+                "describe the main object's color, label, physical condition (intact vs crushed/deformed), and top end."
+            )
         describe_ms = 0.0
         if describe and not log_shape:
-            desc_msg = [{
-                "role": "user",
-                "content": [
-                    {"type": "image"},
-                    {"type": "image"},
-                    {"type": "text", "text": describe_prompt_text},
-                ],
-            }]
+            desc_content = [{"type": "image"} for _ in row_images] + [{"type": "text", "text": describe_prompt_text}]
+            desc_msg = [{"role": "user", "content": desc_content}]
             desc_prompt = self.processor.apply_chat_template(desc_msg, add_generation_prompt=True)
-            desc_raw = self.processor(text=desc_prompt, images=[pil_img, pil_zoom], return_tensors="pt")
+            desc_raw = self.processor(text=desc_prompt, images=row_images, return_tensors="pt")
             desc_in = {
                 k: (v.to(self.device, dtype=self.dtype) if torch.is_floating_point(v) else v.to(self.device))
                 for k, v in desc_raw.items()
@@ -1473,30 +1500,24 @@ class SmolVLM2Verifier:
             if neg_claim is not None:
                 # Position-debiased 2-way forced choice: Pass 1 puts pos in (A), Pass 2 swaps pos into (B)
                 p1_idx = len(flat_wrapped)
-                flat_wrapped.append(self._wrap_ab_choice(pos_claim, neg_claim))
+                flat_wrapped.append(self._wrap_ab_choice(pos_claim, neg_claim, use_dual=needs_ends_zoom))
                 p2_idx = len(flat_wrapped)
-                flat_wrapped.append(self._wrap_ab_choice(neg_claim, pos_claim))
+                flat_wrapped.append(self._wrap_ab_choice(neg_claim, pos_claim, use_dual=needs_ends_zoom))
                 check_spans.append((p1_idx, p2_idx))
             else:
                 idx = len(flat_wrapped)
-                flat_wrapped.append(self._wrap_yes_no_question(pos_claim))
+                flat_wrapped.append(self._wrap_yes_no_question(pos_claim, use_dual=needs_ends_zoom))
                 check_spans.append((idx, None))
 
         prompts = []
         for wrapped_q in flat_wrapped:
-            messages = [{
-                "role": "user",
-                "content": [
-                    {"type": "image"},
-                    {"type": "image"},
-                    {"type": "text", "text": wrapped_q}
-                ],
-            }]
+            msg_content = [{"type": "image"} for _ in row_images] + [{"type": "text", "text": wrapped_q}]
+            messages = [{"role": "user", "content": msg_content}]
             prompts.append(self.processor.apply_chat_template(messages, add_generation_prompt=True))
 
         raw_inputs = self.processor(
             text=prompts,
-            images=[[pil_img, pil_zoom] for _ in flat_wrapped],
+            images=[row_images for _ in flat_wrapped],
             padding=True,
             return_tensors="pt",
         )
@@ -1524,7 +1545,8 @@ class SmolVLM2Verifier:
         check_scores = []
         min_ab_log_odds = 0.14  # >= 53.5% debiased confidence so ~50% coin-flips are rejected
         if not log_shape:
-            print(f"   📍 [STEP: Stage 0b — Batched Debiased Dual-View Logit Gate ({dt_ms:.0f} ms)]")
+            mode_tag = "Dual-View" if needs_ends_zoom else "Full-Body"
+            print(f"   📍 [STEP: Stage 0b — Batched Debiased {mode_tag} Logit Gate ({dt_ms:.0f} ms)]")
         for i, (idx1, idx2) in enumerate(check_spans):
             if idx2 is not None:
                 # Pass 1: target claim is (A), opposite is (B)
@@ -3065,7 +3087,7 @@ def detect_with_rotation(model, frame: np.ndarray, conf: float = 0.20, iou: floa
     proc_frame = _enhance_low_light(frame)
     ctx = torch.inference_mode() if torch is not None else contextlib.nullcontext()
     with ctx:
-        results = model(proc_frame, verbose=False, conf=conf, iou=iou)
+        results = model(proc_frame, verbose=False, conf=conf, iou=iou, agnostic_nms=True)
 
     if results and len(results) > 0 and results[0].boxes is not None and len(results[0].boxes) > 0:
         if target_class_ids is None or any(int(b.cls[0].item()) in target_class_ids for b in results[0].boxes):
@@ -3087,15 +3109,15 @@ def detect_with_rotation(model, frame: np.ndarray, conf: float = 0.20, iou: floa
 
     for rot_name, rot_fn in to_try:
         with ctx:
-            res_rot = model(rot_fn(proc_frame), verbose=False, conf=conf, iou=iou)
+            res_rot = model(rot_fn(proc_frame), verbose=False, conf=conf, iou=iou, agnostic_nms=True)
         if res_rot and len(res_rot) > 0 and res_rot[0].boxes is not None and len(res_rot[0].boxes) > 0:
             if target_class_ids is None or any(int(b.cls[0].item()) in target_class_ids for b in res_rot[0].boxes):
                 return [derotate_detections(res_rot[0], rot_name, orig_w, orig_h)]
     return results
 
 
-def merge_nearby_boxes(boxes: List[Tuple[int, int, int, int]], gap_px: int = 45) -> List[Tuple[int, int, int, int]]:
-    """Merge fragmented/overlapping YOLO boxes (e.g. cap + crushed body) into full-object boxes."""
+def merge_nearby_boxes(boxes: List[Tuple[int, int, int, int]], gap_px: int = 18) -> List[Tuple[int, int, int, int]]:
+    """Merge fragmented/overlapping parts of the same object; never merge two distinct full objects side-by-side."""
     if len(boxes) <= 1:
         return boxes
     merged = list(boxes)
@@ -3113,7 +3135,26 @@ def merge_nearby_boxes(boxes: List[Tuple[int, int, int, int]], gap_px: int = 45)
                 if used[j]:
                     continue
                 bx1, by1, bx2, by2 = merged[j]
-                if not (ax2 + gap_px < bx1 or bx2 + gap_px < ax1 or ay2 + gap_px < by1 or by2 + gap_px < ay1):
+                aw, ah = max(1, ax2 - ax1), max(1, ay2 - ay1)
+                bw, bh = max(1, bx2 - bx1), max(1, by2 - by1)
+                area_a, area_b = aw * ah, bw * bh
+                ix = max(0, min(ax2, bx2) - max(ax1, bx1))
+                iy = max(0, min(ay2, by2) - max(ay1, by1))
+                inter = ix * iy
+                iou = inter / float(max(1, area_a + area_b - inter))
+                contain = inter / float(max(1, min(area_a, area_b)))
+                small_frag = min(area_a, area_b) < 0.55 * max(area_a, area_b)
+                vert_gap = max(0, max(ay1, by1) - min(ay2, by2))
+                horiz_gap = max(0, max(ax1, bx1) - min(ax2, bx2))
+                x_ov_frac = ix / float(max(1, min(aw, bw)))
+                y_ov_frac = iy / float(max(1, min(ah, bh)))
+                should_merge = (
+                    (iou >= 0.15)
+                    or (contain >= 0.40)
+                    or (small_frag and x_ov_frac >= 0.55 and vert_gap <= gap_px)
+                    or (small_frag and y_ov_frac >= 0.55 and horiz_gap <= gap_px)
+                )
+                if should_merge:
                     ax1, ay1 = min(ax1, bx1), min(ay1, by1)
                     ax2, ay2 = max(ax2, bx2), max(ay2, by2)
                     used[j] = True
@@ -3180,8 +3221,8 @@ class ObjectTracker:
                 poly = yolo_results[0].masks.xy[box_idx] if (has_masks and box_idx < len(yolo_results[0].masks.xy)) else None
                 raw_polys.append(poly)
 
-        # Merge fragmented/reflective sub-detections (e.g., bottle label vs lower clear body) into full boxes
-        merged_rects = merge_nearby_boxes(raw_rects, gap_px=50)
+        # Merge fragmented/overlapping sub-detections of the same bottle; keep neighboring objects separate
+        merged_rects = merge_nearby_boxes(raw_rects, gap_px=18)
         valid_candidates = []
         for bx1, by1, bx2, by2 in merged_rects:
             cand_box = [float(bx1), float(by1), float(bx2), float(by2)]
@@ -3202,8 +3243,8 @@ class ObjectTracker:
             if self.smooth_box is not None:
                 iou = compute_iou(self.smooth_box, cand_box)
                 dist = math.hypot(cand_cx - (self.smooth_box[0] + self.smooth_box[2]) / 2.0, cand_cy - (self.smooth_box[1] + self.smooth_box[3]) / 2.0)
-                if iou >= 0.05 or dist < 250.0:
-                    valid_candidates.append((iou * 0.65 + max(0.0, 1.0 - (dist / float(fw))) * 0.35, cand_box, cand_area, poly))
+                if iou >= 0.15 or dist < 95.0:
+                    valid_candidates.append((iou * 0.75 + max(0.0, 1.0 - (dist / float(fw))) * 0.25, cand_box, cand_area, poly))
             else:
                 valid_candidates.append((1.0, cand_box, cand_area, poly))
 
@@ -3631,7 +3672,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                 if int(box.cls[0].item()) in TARGET_CLASS_IDS:
                     bx1, by1, bx2, by2 = map(int, box.xyxy[0].tolist())
                     raw_boxes.append((max(0, bx1), max(0, by1), min(w, bx2), min(h, by2), i, box))
-            merged_rects = merge_nearby_boxes([(b[0], b[1], b[2], b[3]) for b in raw_boxes], gap_px=50)
+            merged_rects = merge_nearby_boxes([(b[0], b[1], b[2], b[3]) for b in raw_boxes], gap_px=18)
 
             for bx1, by1, bx2, by2 in merged_rects:
                 cx, cy = (bx1 + bx2) // 2, (by1 + by2) // 2

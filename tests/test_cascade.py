@@ -27,6 +27,7 @@ from perception_cascade import (  # noqa: E402
     extract_candidates,
     extract_hybrid_mask,
     filter_candidates,
+    filter_foreground_depth_mask,
     parse_query,
 )
 from perception_cascade.candidate_extractor import merge_same_object_fragments  # noqa: E402
@@ -184,6 +185,26 @@ class TestHybridMaskingAndFragments(unittest.TestCase):
         self.assertEqual(int(np.sum(isolated[:, :150] > 0)), 0)
         self.assertGreater(int(np.sum(isolated[60:200, 150:230] > 0)), 5000)
 
+    def test_foreground_depth_mask_strips_far_bleed_and_warns_near_field(self):
+        H, W = 120, 160
+        mask = np.zeros((H, W), dtype=np.uint8)
+        mask[20:100, 40:120] = 255
+        depth = np.full((H, W), 520, dtype=np.uint16)  # Background bleed at 520 mm
+        depth[30:90, 50:110] = 170                     # True foreground object at 170 mm
+        depth[40:50, 60:70] = 0                        # Specular/invalid depth patch inside object
+
+        cleaned, diag = filter_foreground_depth_mask(mask, depth, depth_scale=0.001)
+        self.assertGreater(diag["stripped_bg_px"], 1000)
+        self.assertEqual(int(cleaned[22, 42]), 0)      # Far-background bleed stripped
+        self.assertEqual(int(cleaned[60, 80]), 255)    # Foreground kept
+        self.assertEqual(int(cleaned[45, 65]), 255)    # Invalid/specular interior kept
+        self.assertFalse(diag["near_field_warn"])
+
+        # Near-field / dropout warning check (p25 < 75 mm)
+        near_depth = np.full((H, W), 60, dtype=np.uint16)
+        _, near_diag = filter_foreground_depth_mask(mask, near_depth, depth_scale=0.001)
+        self.assertTrue(near_diag["near_field_warn"])
+
 
 class TestCascadeFilterAndMicroBatching(unittest.TestCase):
     def _make_two_sock_scene(self):
@@ -219,20 +240,23 @@ class TestCascadeFilterAndMicroBatching(unittest.TestCase):
         self.assertGreater(sel_strict.tier3_logits[0].debiased_log_odds, 0.0)
 
     def test_debiased_ranking_under_strong_slot_bias_and_microbatch_cap(self):
+        from perception_cascade.cascade_filter import build_tier3_view
         H, W = 240, 500
-        rgb = np.full((H, W, 3), 100, dtype=np.uint8)
+        rgb = np.full((H, W, 3), 0, dtype=np.uint8)
         cands = []
         vlm_map = {}
         # Build 5 candidates with distinct brightness signatures so mock scores map unambiguously
-        intensities = [30, 80, 140, 195, 245]
-        net_deltas = [-1.5, -0.4, +2.6, +0.5, -1.0]  # Candidate #2 (intensity 140) is true winner (+2.6)
+        intensities = [20, 75, 135, 195, 250]
+        net_deltas = [-1.5, -0.4, +2.6, +0.5, -1.0]  # Candidate #2 is true winner (+2.6)
         for i, (val, delta) in enumerate(zip(intensities, net_deltas)):
             x1, x2 = 20 + i * 95, 85 + i * 95
             rgb[50:190, x1:x2] = (val, val, val)
             m = np.zeros((H, W), dtype=np.uint8)
             m[50:190, x1:x2] = 255
-            cands.append(Candidate(i, (x1, 50, x2, 190), "water bottle", 0, 0.70, mask=m, mask_source="depth_hybrid", pixel_area=9100))
-            vlm_map[val] = ("deformed", delta)
+            cand = Candidate(i, (x1, 50, x2, 190), "water bottle", 0, 0.70, mask=m, mask_source="depth_hybrid", pixel_area=9100)
+            cands.append(cand)
+            view_mean = int(round(float(np.mean(build_tier3_view(rgb, cand, "object_crop")))))
+            vlm_map[view_mean] = ("deformed", delta)
 
         spec = parse_query("deformed water bottle")
         # Huge slot-B bias (+4.0 logits): naive Pass 1 alone would be overwhelmed, counterbalancing cancels it
@@ -244,6 +268,58 @@ class TestCascadeFilterAndMicroBatching(unittest.TestCase):
         self.assertEqual(len(sel.tier3_logits), 5)  # Logits saved for ALL 5 surviving candidates
         self.assertTrue(all(bs <= 3 for bs in mock_vlm.batch_sizes), f"Exceeded batch limit: {mock_vlm.batch_sizes}")
         self.assertEqual(mock_vlm.batch_sizes, [3, 3, 3, 1])
+
+    def test_disambiguation_no_early_exit_when_unpruned_single_candidate(self):
+        H, W = 240, 320
+        rgb = np.full((H, W, 3), 120, dtype=np.uint8)
+        rgb[50:180, 90:190] = (140, 140, 140)
+        m = np.zeros((H, W), dtype=np.uint8)
+        m[50:180, 90:190] = 255
+        cand = Candidate(0, (90, 50, 190, 180), "water bottle", 0, 0.88, mask=m, mask_source="depth_hybrid", pixel_area=13000)
+        spec = parse_query("deformed water bottle")
+
+        # Negative score on the single unpruned candidate must run Tier 3 and reject
+        mock_vlm = _MockBatchVLM({140: ("deformed", -1.2)})
+        sel = filter_candidates([cand], spec, rgb, vlm_backend=mock_vlm, policy="disambiguation")
+        self.assertFalse(sel.early_exit)
+        self.assertEqual(mock_vlm.total_prompts, 2)
+        self.assertEqual(sel.status, "REJECTED_THRESHOLD")
+        self.assertIsNone(sel.winner)
+
+    def test_tier3_min_log_odds_and_tie_ambiguity_rejection(self):
+        H, W = 240, 320
+        rgb = np.full((H, W, 3), 100, dtype=np.uint8)
+        rgb[40:180, 30:120] = (80, 80, 80)
+        rgb[40:180, 170:260] = (200, 200, 200)
+        m0 = np.zeros((H, W), dtype=np.uint8); m0[40:180, 30:120] = 255
+        m1 = np.zeros((H, W), dtype=np.uint8); m1[40:180, 170:260] = 255
+        c0 = Candidate(0, (30, 40, 120, 180), "water bottle", 0, 0.85, mask=m0, mask_source="depth_hybrid", pixel_area=12600)
+        c1 = Candidate(1, (170, 40, 260, 180), "water bottle", 0, 0.85, mask=m1, mask_source="depth_hybrid", pixel_area=12600)
+        spec = parse_query("deformed water bottle")
+
+        # 1) Noise floor: single candidate with log_odds=+0.10 < 0.20 -> REJECTED_THRESHOLD
+        sel_low = filter_candidates([c0], spec, rgb, vlm_backend=_MockBatchVLM({80: ("deformed", 0.10)}), policy="disambiguation")
+        self.assertIsNone(sel_low.winner)
+        self.assertEqual(sel_low.status, "REJECTED_THRESHOLD")
+
+        # 2) Ambiguous tie: +0.35 vs +0.34 (margin 0.01 < 0.15) -> REJECTED_AMBIGUOUS
+        sel_tie = filter_candidates(
+            [c0, c1], spec, rgb,
+            vlm_backend=_MockBatchVLM({80: ("deformed", 0.35), 200: ("deformed", 0.34)}),
+            policy="disambiguation",
+        )
+        self.assertIsNone(sel_tie.winner)
+        self.assertEqual(sel_tie.status, "REJECTED_AMBIGUOUS")
+
+        # 3) Clean margin: +0.48 vs +0.03 (margin 0.45 >= 0.15) -> SELECTED #0
+        sel_win = filter_candidates(
+            [c0, c1], spec, rgb,
+            vlm_backend=_MockBatchVLM({80: ("deformed", 0.48), 200: ("deformed", 0.03)}),
+            policy="disambiguation",
+        )
+        self.assertIsNotNone(sel_win.winner)
+        self.assertEqual(sel_win.winner.candidate_id, 0)
+        self.assertEqual(sel_win.status, "SELECTED")
 
 
 class TestTrialRecorderAndOfflineEval(unittest.TestCase):

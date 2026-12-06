@@ -378,6 +378,8 @@ def filter_candidates(
     vlm_batch_size: int = 4,
     debug_caption: bool = False,
     n_raw: Optional[int] = None,
+    min_log_odds: float = 0.20,
+    min_margin: float = 0.15,
 ) -> SelectionResult:
     """Filter and rank candidates strictly across Tier 1 -> Tier 2 -> Tier 3 with configurable early exit."""
     t_start = time.perf_counter()
@@ -446,13 +448,14 @@ def filter_candidates(
         )
 
     has_downstream_filters = bool(tier2_filters or tier3_filters)
-    if len(survivors) == 1 and (not has_downstream_filters or policy == "disambiguation"):
+    pruned_by_tier1 = (n_base > 1 and len(survivors) < n_base)
+    if len(survivors) == 1 and (not has_downstream_filters or (policy == "disambiguation" and pruned_by_tier1)):
         winner = survivors[0]
         funnel["N_tier2"] = 0
         funnel["N_tier3"] = 0
         surv_ids["tier2"] = list(surv_ids["tier1"])
         surv_ids["tier3"] = list(surv_ids["tier1"])
-        early = bool(has_downstream_filters and policy == "disambiguation")
+        early = bool(has_downstream_filters and policy == "disambiguation" and pruned_by_tier1)
         latencies["total_semantic_ms"] = (time.perf_counter() - t_start) * 1000.0
         return SelectionResult(
             winner=winner,
@@ -466,7 +469,9 @@ def filter_candidates(
         )
 
     # ── Tier 2: Optional CLIP Material / Subtype Filtering ───────────────────
-    if tier2_filters and enable_tier2 and clip_backend is not None:
+    n_before_t2 = len(survivors)
+    ran_t2 = bool(tier2_filters and enable_tier2 and clip_backend is not None)
+    if ran_t2:
         t2_0 = time.perf_counter()
         survivors = _apply_tier2_clip_filter(survivors, tier2_filters, target_spec, rgb_bgr, clip_backend)
         latencies["tier2_ms"] = (time.perf_counter() - t2_0) * 1000.0
@@ -481,11 +486,13 @@ def filter_candidates(
             funnel_counts=funnel, latencies_ms=latencies, surviving_ids_by_tier=surv_ids,
         )
 
-    if len(survivors) == 1 and (not tier3_filters or policy == "disambiguation"):
+    pruned_by_tier2 = bool(ran_t2 and n_before_t2 > 1 and len(survivors) < n_before_t2)
+    pruned_so_far = pruned_by_tier1 or pruned_by_tier2
+    if len(survivors) == 1 and (not tier3_filters or (policy == "disambiguation" and pruned_so_far)):
         winner = survivors[0]
         funnel["N_tier3"] = 0
         surv_ids["tier3"] = list(surv_ids["tier2"])
-        early = bool(tier3_filters and policy == "disambiguation")
+        early = bool(tier3_filters and policy == "disambiguation" and pruned_so_far)
         latencies["total_semantic_ms"] = (time.perf_counter() - t_start) * 1000.0
         return SelectionResult(
             winner=winner,
@@ -546,11 +553,20 @@ def filter_candidates(
     if runner_lo is not None:
         winner.tier_scores["tier3_margin_over_runner_up"] = round(best_lo - runner_lo, 4)
 
-    # Global neutral symmetry guard (> 0.0 means target hypothesis beat contrast hypothesis)
-    if best_lo <= 0.0:
+    # Global noise-floor and ambiguity-margin guards
+    if best_lo < float(min_log_odds):
         latencies["total_semantic_ms"] = (time.perf_counter() - t_start) * 1000.0
         return SelectionResult(
             winner=None, status="REJECTED_THRESHOLD", policy=policy,
+            early_exit=False, early_exit_tier=None,
+            funnel_counts=funnel, latencies_ms=latencies,
+            tier3_logits=tier3_records, surviving_ids_by_tier=surv_ids, debug_captions=captions,
+        )
+
+    if runner_lo is not None and (best_lo - runner_lo) < float(min_margin):
+        latencies["total_semantic_ms"] = (time.perf_counter() - t_start) * 1000.0
+        return SelectionResult(
+            winner=None, status="REJECTED_AMBIGUOUS", policy=policy,
             early_exit=False, early_exit_tier=None,
             funnel_counts=funnel, latencies_ms=latencies,
             tier3_logits=tier3_records, surviving_ids_by_tier=surv_ids, debug_captions=captions,

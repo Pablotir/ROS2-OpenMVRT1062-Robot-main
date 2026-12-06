@@ -42,6 +42,7 @@ try:
         extract_candidates,
         extract_hybrid_mask,
         filter_candidates,
+        filter_foreground_depth_mask,
         parse_query,
         resolve_repo_model_path,
     )
@@ -3329,9 +3330,56 @@ class ObjectTracker:
         return False, self.smooth_center, self.last_area, "lost"
 
 
+_CASCADE_PALETTE = [(0, 220, 0), (255, 180, 0), (0, 220, 255), (255, 80, 220), (80, 180, 255)]
+
+
+def _draw_candidate_overlays(
+    frame_bgr: np.ndarray,
+    candidates: List[Any],
+    winner_id: Optional[int] = None,
+    tier3_scores: Optional[Dict[int, float]] = None,
+    cached_ids: Optional[set] = None,
+    banner_text: str = "",
+) -> np.ndarray:
+    """Render translucent masks (alpha=0.35), contours, bboxes, and Tier 3 scores onto frame_bgr."""
+    vis = frame_bgr.copy()
+    h, w = vis.shape[:2]
+    cached_set = cached_ids or set()
+    scores_map = tier3_scores or {}
+
+    for c in candidates:
+        bx1, by1, bx2, by2 = c.bbox
+        is_cached = c.candidate_id in cached_set
+        is_winner = (winner_id is not None and c.candidate_id == winner_id)
+        col_bgr = (0, 128, 255) if is_cached else ((0, 255, 80) if is_winner else _CASCADE_PALETTE[c.candidate_id % len(_CASCADE_PALETTE)])
+        if c.mask is not None and c.mask.shape[:2] == (h, w) and np.any(c.mask > 0):
+            m_bool = c.mask > 0
+            overlay = np.full_like(vis, col_bgr, dtype=np.uint8)
+            blended = cv2.addWeighted(vis, 0.65, overlay, 0.35, 0.0)
+            vis[m_bool] = blended[m_bool]
+            cnts, _ = cv2.findContours(c.mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(vis, cnts, -1, col_bgr, 3 if is_winner else 2)
+        cv2.rectangle(vis, (bx1, by1), (bx2, by2), col_bgr, 3 if is_winner else 2)
+        if is_cached:
+            lbl = f"#{c.candidate_id} CACHED"
+        else:
+            lbl = f"#{c.candidate_id} {c.raw_class} {c.confidence:.2f} [{c.mask_source}]"
+            if c.candidate_id in scores_map:
+                lbl += f" lo={scores_map[c.candidate_id]:+.2f}"
+            if is_winner:
+                lbl = "WINNER " + lbl
+        cv2.putText(vis, lbl, (bx1, max(18, by1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.46, col_bgr, 2)
+
+    if banner_text:
+        cv2.putText(vis, banner_text, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 220, 0), 2)
+    return vis
+
+
 def align_arm(robot, cap: RealSenseStream, model, tracker: ObjectTracker,
               max_frames: Optional[int] = None,
-              target_class_ids: Optional[List[int]] = None) -> Tuple[bool, Optional[Tuple[int, int]]]:
+              target_class_ids: Optional[List[int]] = None,
+              overlay_mask: Optional[np.ndarray] = None,
+              overlay_label: str = "") -> Tuple[bool, Optional[Tuple[int, int]]]:
     centred_streak, lost_streak = 0, 0
     last_obj_pixel = None
     effective_max = max_frames if max_frames is not None else ALIGN_MAX_FRAMES
@@ -3360,6 +3408,25 @@ def align_arm(robot, cap: RealSenseStream, model, tracker: ObjectTracker,
         found, center, _, src = tracker.detect(color, results, cls_ids, cap=cap, robot=robot)
 
         display = color.copy()
+        if overlay_mask is not None and overlay_mask.shape[:2] == (h, w) and np.any(overlay_mask > 0):
+            draw_m = overlay_mask
+            if tracker.last_box is not None and np.any(overlay_mask > 0):
+                ys_m, xs_m = np.where(overlay_mask > 0)
+                m_cx, m_cy = int(np.mean(xs_m)), int(np.mean(ys_m))
+                t_cx = int((tracker.last_box[0] + tracker.last_box[2]) / 2)
+                t_cy = int((tracker.last_box[1] + tracker.last_box[3]) / 2)
+                dx, dy = t_cx - m_cx, t_cy - m_cy
+                if abs(dx) > 2 or abs(dy) > 2:
+                    M_shift = np.float32([[1, 0, dx], [0, 1, dy]])
+                    draw_m = cv2.warpAffine(overlay_mask, M_shift, (w, h), flags=cv2.INTER_NEAREST)
+            m_bool = draw_m > 0
+            if np.any(m_bool):
+                ov = np.full_like(display, (0, 255, 80), dtype=np.uint8)
+                display[m_bool] = cv2.addWeighted(display, 0.65, ov, 0.35, 0.0)[m_bool]
+                cnts_a, _ = cv2.findContours(draw_m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(display, cnts_a, -1, (0, 255, 80), 2)
+        if overlay_label:
+            cv2.putText(display, overlay_label, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 80), 2)
         cv2.line(display, (frame_cx - 20, frame_cy), (frame_cx + 20, frame_cy), (0, 0, 255), 1)
         cv2.line(display, (frame_cx, frame_cy - 20), (frame_cx, frame_cy + 20), (0, 0, 255), 1)
         cv2.circle(display, (frame_cx, frame_cy), 6, (0, 0, 255), -1)
@@ -3532,6 +3599,9 @@ def run_pick_loop(
     enable_tier2: bool = False,
     debug_caption: bool = False,
     record_trial: bool = False,
+    tier3_min_log_odds: float = 0.20,
+    tier3_min_margin: float = 0.15,
+    no_legacy_fallback: bool = False,
 ):
     global T_CAM_WRIST, TARGET_DESC, YOLO_CLASS_ID, TARGET_CLASS_IDS, _VLM_VERIFIER, HEADLESS
 
@@ -3827,32 +3897,26 @@ def run_pick_loop(
                 )
                 extract_ms = (time.perf_counter() - t_ext0) * 1000.0
 
-                _PALETTE = [(0, 220, 0), (255, 180, 0), (0, 220, 255), (255, 80, 220), (80, 180, 255)]
                 active_cands = []
+                cached_ids = set()
                 for c in all_cands:
-                    bx1, by1, bx2, by2 = c.bbox
                     is_cached = rejection_cache.mark_seen_or_check(c.centroid_base_mm, bbox=c.bbox)
-                    col_bgr = (0, 128, 255) if is_cached else _PALETTE[c.candidate_id % len(_PALETTE)]
-                    if c.mask is not None and c.mask.shape[:2] == (h, w) and np.any(c.mask > 0):
-                        m_bool = c.mask > 0
-                        overlay = np.full_like(display, col_bgr, dtype=np.uint8)
-                        display[m_bool] = cv2.addWeighted(display, 0.65, overlay, 0.35, 0.0)[m_bool]
-                        cnts, _ = cv2.findContours(c.mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                        cv2.drawContours(display, cnts, -1, col_bgr, 2)
-                    cv2.rectangle(display, (bx1, by1), (bx2, by2), col_bgr, 2)
                     if is_cached:
-                        cv2.putText(display, f"#{c.candidate_id} CACHED", (bx1, max(15, by1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, col_bgr, 2)
+                        cached_ids.add(c.candidate_id)
                     else:
                         active_cands.append(c)
-                        cv2.putText(
-                            display,
-                            f"#{c.candidate_id} {c.raw_class} {c.confidence:.2f} [{c.mask_source}]",
-                            (bx1, max(15, by1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, col_bgr, 2,
-                        )
+
+                display = _draw_candidate_overlays(display, all_cands, cached_ids=cached_ids)
 
                 if all_cands:
                     for c in all_cands:
-                        print(f"   🎭 [Mask] #{c.candidate_id} {c.raw_class} conf={c.confidence:.2f} src={c.mask_source} cov={c.depth_coverage:.2f} area={c.pixel_area}px box={c.bbox}")
+                        dv_pct = 0.0
+                        if c.mask is not None and depth_raw is not None and depth_raw.shape[:2] == c.mask.shape[:2]:
+                            m_fg = c.mask > 0
+                            m_cnt = int(np.sum(m_fg))
+                            if m_cnt > 0:
+                                dv_pct = 100.0 * float(np.sum(m_fg & (depth_raw > 0))) / float(m_cnt)
+                        print(f"   🎭 [Mask] #{c.candidate_id} {c.raw_class} conf={c.confidence:.2f} src={c.mask_source} cov={c.depth_coverage:.2f} depth_valid={dv_pct:.1f}% area={c.pixel_area}px box={c.bbox}")
 
                 rejection_cache.prune_vacated()
 
@@ -3894,6 +3958,8 @@ def run_pick_loop(
                             vlm_batch_size=vlm_batch_size,
                             debug_caption=use_dbg_cap,
                             n_raw=funnel_init.get("N_raw", len(all_cands)),
+                            min_log_odds=tier3_min_log_odds,
+                            min_margin=tier3_min_margin,
                         )
                     except Exception as exc:
                         cas_out["err"] = exc
@@ -3903,13 +3969,10 @@ def run_pick_loop(
                 while ct.is_alive():
                     c_live, has_d_live, dmap_live = cap.read()
                     if c_live is not None and has_d_live:
-                        live_disp = c_live.copy()
-                        for cand in active_cands:
-                            cv2.rectangle(live_disp, (cand.bbox[0], cand.bbox[1]), (cand.bbox[2], cand.bbox[3]), (255, 200, 0), 2)
-                        cv2.putText(
-                            live_disp,
-                            f"CASCADE [{policy}] N={len(active_cands)} ({time.perf_counter() - vlm_t0:.1f}s)",
-                            (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 200, 0), 2,
+                        live_disp = _draw_candidate_overlays(
+                            c_live,
+                            active_cands,
+                            banner_text=f"CASCADE [{policy}] N={len(active_cands)} ({time.perf_counter() - vlm_t0:.1f}s)",
                         )
                         _show_frame("Picker Vision", _make_vis(live_disp, dmap_live))
                     if not HEADLESS:
@@ -3960,11 +4023,30 @@ def run_pick_loop(
                 x1, y1, x2, y2 = winner_box
                 crop = color[max(0, y1):min(h, y2), max(0, x1):min(w, x2)].copy()
                 vlm_meta = sel.to_metrics_dict()
+                tier3_scores_map = {
+                    c.candidate_id: float(c.tier_scores["tier3_total_log_odds"])
+                    for c in active_cands if "tier3_total_log_odds" in c.tier_scores
+                }
+                win_vis = _draw_candidate_overlays(
+                    color,
+                    active_cands,
+                    winner_id=sel.winner.candidate_id,
+                    tier3_scores=tier3_scores_map,
+                    banner_text=f"SELECTED #{sel.winner.candidate_id} [{sel.status}]",
+                )
+                _show_frame("Picker Vision", _make_vis(win_vis, depth_colormap))
+                if not HEADLESS:
+                    cv2.waitKey(1)
 
+                win_lo = tier3_scores_map.get(sel.winner.candidate_id)
+                win_ov_lbl = f"ALIGNING #{sel.winner.candidate_id} {sel.winner.raw_class}" + (f" lo={win_lo:+.2f}" if win_lo is not None else "")
                 print(f"\n🎯 [STEP: Stage 1 — Visual Servoing Alignment] Locking winner cand#{sel.winner.candidate_id} box={winner_box}...")
                 tracker = ObjectTracker()
                 tracker.lock_on(color, x1, y1, x2, y2, centroid_base_mm=sel.winner.centroid_base_mm)
-                aligned, final_pixel = align_arm(robot, cap, model, tracker, target_class_ids=[0])
+                aligned, final_pixel = align_arm(
+                    robot, cap, model, tracker, target_class_ids=[0],
+                    overlay_mask=winner_mask, overlay_label=win_ov_lbl,
+                )
                 if not aligned or final_pixel is None:
                     print("❌ [STEP: Stage 1 Failed] Alignment failed — restarting search")
                     research_log.log_trial({
@@ -4009,6 +4091,31 @@ def run_pick_loop(
                     color_aligned.shape[:2],
                 )
                 x1_a, y1_a, x2_a, y2_a = locked_clean
+                seg_mask, fg_diag = filter_foreground_depth_mask(seg_mask, depth_al, d_scale_al)
+                print(
+                    f"   📏 [MaskDepth] valid={fg_diag['valid_px_pct']:.1f}% "
+                    f"p10={fg_diag['p10_mm']:.0f} p25={fg_diag['p25_mm']:.0f} "
+                    f"p50={fg_diag['p50_mm']:.0f} p90={fg_diag['p90_mm']:.0f}mm "
+                    f"stripped_bg={fg_diag['stripped_bg_px']}px clip_top={y1_a == 0}"
+                )
+                if fg_diag["near_field_warn"]:
+                    print(f"   ⚠️ [WARN] D405 near-field/depth dropout inside mask (valid={fg_diag['valid_px_pct']:.1f}%, p25={fg_diag['p25_mm']:.1f}mm)")
+                snap_cand = Candidate(
+                    candidate_id=sel.winner.candidate_id,
+                    bbox=(x1_a, y1_a, x2_a, y2_a),
+                    raw_class=target_spec.base_noun,
+                    class_id=0,
+                    confidence=sel.winner.confidence,
+                    mask=seg_mask,
+                    mask_source=aligned_m_src,
+                )
+                snap_vis = _draw_candidate_overlays(
+                    color_aligned, [snap_cand], winner_id=snap_cand.candidate_id,
+                    banner_text=f"PRE-ANYGRASP #{snap_cand.candidate_id} valid={fg_diag['valid_px_pct']:.0f}%",
+                )
+                _show_frame("Picker Vision", _make_vis(snap_vis, depth_colormap))
+                if not HEADLESS:
+                    cv2.waitKey(1)
             else:
                 results = detect_with_rotation(model, color, conf=YOLO_CONF, iou=0.55, target_class_ids=TARGET_CLASS_IDS, cycle_one_rotation=True)
                 target_box, target_box_idx, target_base_xyz = None, -1, None
@@ -4214,6 +4321,11 @@ def run_pick_loop(
 
             # Legacy Tier 2 Fallback (only if AnyGrasp did not solve)
             if grab_pos is None:
+                if USE_TIER2_ANYGRASP and no_legacy_fallback:
+                    print("🛑 [STEP: Stage 2b Skipped] --no-legacy-fallback active — aborting grasp and returning to SEARCHING.")
+                    smooth_move(robot, START_POS, step_size=2.0, step_delay=0.03)
+                    STATE = "SEARCHING"
+                    continue
                 if not USE_TIER2_ANYGRASP:
                     print("\n🧮 [STEP: Stage 2b — Legacy Tier 2 Grasp Synthesis]")
                 depth_raw, d_scale = cap.get_raw_depth()
@@ -4419,6 +4531,9 @@ def main():
     parser.add_argument("--debug-caption", action="store_true", help="Run uncapped debug scene captioning (off on normal hot path)")
     parser.add_argument("--describe", action="store_true", help="Alias for --debug-caption / legacy Stage 0a description")
     parser.add_argument("--record-trial", action="store_true", help="Save immutable offline replay trial bundles (rgb, depth, masks, logits)")
+    parser.add_argument("--tier3-min-log-odds", type=float, default=0.20, help="Global Tier 3 minimum debiased log-odds threshold (default: 0.20)")
+    parser.add_argument("--tier3-min-margin", type=float, default=0.15, help="Global Tier 3 minimum margin over runner-up when >=2 candidates (default: 0.15)")
+    parser.add_argument("--no-legacy-fallback", action="store_true", help="Abort and re-scan instead of falling back to Legacy Tier 2 when AnyGrasp/IK rejects")
     parser.add_argument("--headless", action="store_true", help="Disable OpenCV X11 window display")
     parser.add_argument("--test-unit", action="store_true", help="Run offline kinematic unit tests")
     parser.add_argument("--benchmark", action="store_true", help="Run offline synthetic AnyGrasp pipeline benchmark")
@@ -4449,6 +4564,9 @@ def main():
         enable_tier2=args.enable_tier2,
         debug_caption=args.debug_caption,
         record_trial=args.record_trial,
+        tier3_min_log_odds=args.tier3_min_log_odds,
+        tier3_min_margin=args.tier3_min_margin,
+        no_legacy_fallback=args.no_legacy_fallback,
     )
 
 

@@ -29,6 +29,28 @@ import gc
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple, Optional, Any
 
+_SELF_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SELF_SCRIPTS_DIR)
+
+try:
+    from perception_cascade import (
+        Candidate,
+        TargetSpec,
+        TrialRecorder,
+        build_target_mask,
+        extract_candidates,
+        extract_hybrid_mask,
+        filter_candidates,
+        parse_query,
+        resolve_repo_model_path,
+    )
+    from perception_cascade.backends import CLIPTier2Backend, SmolVLM2CascadeBackend
+    _CASCADE_AVAILABLE = True
+except Exception as _cascade_imp_err:
+    _CASCADE_AVAILABLE = False
+    _CASCADE_IMPORT_ERROR = str(_cascade_imp_err)
+
 # ── Disable X11 MIT-SHM inside Docker BEFORE any GUI/CUDA library loads ──────
 # GTK3 (used by OpenCV cv2.imshow) ignores env vars and calls XShmAttach across
 # Docker's IPC boundary, causing fatal Gdk-ERROR BadAccess/BadValue crashes.
@@ -1614,6 +1636,11 @@ class SmolVLM2Verifier:
             "_vlm_zoom_bgr": zoom_crop,
         }
 
+    def get_cascade_backend(self):
+        if not _CASCADE_AVAILABLE or self.model is None or self.processor is None:
+            return None
+        return SmolVLM2CascadeBackend(self.model, self.processor, torch, device=self.device, dtype=self.dtype)
+
 
 class ResearchTrialLogger:
     """Logs structured trial JSONL records and crop images for research paper analysis."""
@@ -1708,15 +1735,16 @@ class SemanticConfirmationGate:
 
         if self.trt_engine is None and YOLO is not None:
             for w in ("yolo11n-seg.pt", "yolov8n-seg.pt", "yolo11s-seg.pt"):
-                if os.path.exists(w):
+                w_resolved = resolve_repo_model_path(w) if _CASCADE_AVAILABLE else (w if os.path.exists(w) else None)
+                if w_resolved and os.path.exists(w_resolved):
                     try:
-                        self.yolo_model = YOLO(w)
+                        self.yolo_model = YOLO(w_resolved)
                         if self.device == "cuda" and torch is not None:
                             self.yolo_model.to(self.device).half()
-                        logger.info(f"Loaded YOLO segmentation model: {w} ({self.device})")
+                        logger.info(f"Loaded YOLO segmentation model: {w_resolved} ({self.device})")
                         break
                     except Exception as e:
-                        logger.warning(f"Failed loading {w}: {e}")
+                        logger.warning(f"Failed loading {w_resolved}: {e}")
 
     @profile_stage("Stage 1: Semantic Confirmation & Dense Masking", target_ms=350.0)
     def segment_and_confirm(self,
@@ -3181,13 +3209,14 @@ class ObjectTracker:
         self.last_center = None
         self.last_area = None
         self.last_mask_polygon = None
+        self.target_centroid_base = None
         self.locked = False
         self.lost_frames = 0
         self.ema_alpha = ema_alpha
         self.max_memory_frames = max_memory_frames
         self.confirmed_frames = 0
 
-    def lock_on(self, frame, x1, y1, x2, y2):
+    def lock_on(self, frame, x1, y1, x2, y2, centroid_base_mm: Optional[Tuple[float, float, float]] = None):
         fh, fw = frame.shape[:2]
         self.smooth_box = [float(x1), float(y1), float(x2), float(y2)]
         cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
@@ -3196,12 +3225,13 @@ class ObjectTracker:
         self.last_center = (cx, cy)
         self.last_area = ((x2 - x1) / fw) * ((y2 - y1) / fh)
         self.last_mask_polygon = None
+        self.target_centroid_base = tuple(float(v) for v in centroid_base_mm) if centroid_base_mm is not None else None
         self.locked = True
         self.lost_frames = 0
         self.confirmed_frames = 1
         print(f"   🔒 Tracker locked on target: box=({x1},{y1},{x2},{y2}) stable_center={self.smooth_center}")
 
-    def detect(self, frame, yolo_results, model_class_id):
+    def detect(self, frame, yolo_results, model_class_id, cap=None, robot=None):
         fh, fw = frame.shape[:2]
         raw_rects = []
         raw_polys = []
@@ -3221,7 +3251,7 @@ class ObjectTracker:
                 poly = yolo_results[0].masks.xy[box_idx] if (has_masks and box_idx < len(yolo_results[0].masks.xy)) else None
                 raw_polys.append(poly)
 
-        # Merge fragmented/overlapping sub-detections of the same bottle; keep neighboring objects separate
+        # Merge fragmented/overlapping sub-detections of the same instance; keep neighboring objects separate
         merged_rects = merge_nearby_boxes(raw_rects, gap_px=18)
         valid_candidates = []
         for bx1, by1, bx2, by2 in merged_rects:
@@ -3240,11 +3270,33 @@ class ObjectTracker:
                             poly = rp
                             break
 
+            # Strict 3D centroid proximity guard against jumping onto adjacent distractors in multi-object scenes
+            dist_3d_ok = True
+            dist_3d_bonus = 0.0
+            if self.target_centroid_base is not None and cap is not None and robot is not None:
+                c_xyz = cap.get_xyz(int(cand_cx), int(cand_cy), search_w=max(10, (bx2 - bx1) // 3), search_h=max(10, (by2 - by1) // 3))
+                if c_xyz is not None:
+                    c_base = depth_to_arm_target(c_xyz, robot, penetration_mm=0.0, verbose=False)
+                    if c_base is not None:
+                        d3 = math.sqrt(
+                            (c_base[0] - self.target_centroid_base[0]) ** 2
+                            + (c_base[1] - self.target_centroid_base[1]) ** 2
+                            + (c_base[2] - self.target_centroid_base[2]) ** 2
+                        )
+                        if d3 > 110.0:
+                            dist_3d_ok = False
+                        else:
+                            dist_3d_bonus = 0.25 * max(0.0, 1.0 - (d3 / 110.0))
+
+            if not dist_3d_ok:
+                continue
+
             if self.smooth_box is not None:
                 iou = compute_iou(self.smooth_box, cand_box)
                 dist = math.hypot(cand_cx - (self.smooth_box[0] + self.smooth_box[2]) / 2.0, cand_cy - (self.smooth_box[1] + self.smooth_box[3]) / 2.0)
-                if iou >= 0.15 or dist < 95.0:
-                    valid_candidates.append((iou * 0.75 + max(0.0, 1.0 - (dist / float(fw))) * 0.25, cand_box, cand_area, poly))
+                if iou >= 0.20 or (self.target_centroid_base is not None and dist_3d_bonus > 0.0) or dist < 85.0:
+                    score = iou * 0.70 + max(0.0, 1.0 - (dist / float(fw))) * 0.20 + dist_3d_bonus
+                    valid_candidates.append((score, cand_box, cand_area, poly))
             else:
                 valid_candidates.append((1.0, cand_box, cand_area, poly))
 
@@ -3278,11 +3330,13 @@ class ObjectTracker:
 
 
 def align_arm(robot, cap: RealSenseStream, model, tracker: ObjectTracker,
-              max_frames: Optional[int] = None) -> Tuple[bool, Optional[Tuple[int, int]]]:
+              max_frames: Optional[int] = None,
+              target_class_ids: Optional[List[int]] = None) -> Tuple[bool, Optional[Tuple[int, int]]]:
     centred_streak, lost_streak = 0, 0
     last_obj_pixel = None
     effective_max = max_frames if max_frames is not None else ALIGN_MAX_FRAMES
     align_conf = max(0.09, YOLO_CONF * 0.65)
+    cls_ids = target_class_ids if target_class_ids is not None else TARGET_CLASS_IDS
 
     initial_pos = get_pos(robot)
     start_pan = initial_pos.get("shoulder_pan.pos", 0.0)
@@ -3296,14 +3350,14 @@ def align_arm(robot, cap: RealSenseStream, model, tracker: ObjectTracker,
         h, w = color.shape[:2]
         frame_cx, frame_cy = (w // 2) + ALIGN_PAN_OFFSET, h // 2
 
-        results = detect_with_rotation(model, color, conf=align_conf, iou=0.45, target_class_ids=TARGET_CLASS_IDS, cycle_one_rotation=True)
+        results = detect_with_rotation(model, color, conf=align_conf, iou=0.45, target_class_ids=cls_ids, cycle_one_rotation=True)
         has_hit = (
             results is not None and len(results) > 0 and results[0].boxes is not None
-            and any(int(b.cls[0].item()) in TARGET_CLASS_IDS for b in results[0].boxes)
+            and any(int(b.cls[0].item()) in cls_ids for b in results[0].boxes)
         )
         if not has_hit:
-            results = detect_with_rotation(model, color, conf=align_conf, iou=0.45, target_class_ids=TARGET_CLASS_IDS, cycle_one_rotation=False)
-        found, center, _, src = tracker.detect(color, results, TARGET_CLASS_IDS)
+            results = detect_with_rotation(model, color, conf=align_conf, iou=0.45, target_class_ids=cls_ids, cycle_one_rotation=False)
+        found, center, _, src = tracker.detect(color, results, cls_ids, cap=cap, robot=robot)
 
         display = color.copy()
         cv2.line(display, (frame_cx - 20, frame_cy), (frame_cx + 20, frame_cy), (0, 0, 255), 1)
@@ -3453,14 +3507,42 @@ def run_benchmark():
 # ═══════════════════════════════════════════════════════════════════════════════
 # Automatic Option 4 Pick-and-Place Loop
 # ═══════════════════════════════════════════════════════════════════════════════
-def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = None, use_vlm: bool = True, headless: bool = False, describe: bool = False):
+def _default_llm_parse_call(prompt: str) -> str:
+    """Startup-only optional local Ollama call (before CUDA perception models allocate VRAM)."""
+    import urllib.request
+    payload = json.dumps({"model": "llama3.2", "prompt": prompt, "stream": False}).encode("utf-8")
+    req = urllib.request.Request("http://localhost:11434/api/generate", data=payload, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=8.0) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return str(data.get("response", ""))
+
+
+def run_pick_loop(
+    target_arg: Optional[str] = None,
+    calib_path: Optional[str] = None,
+    use_vlm: bool = True,
+    headless: bool = False,
+    describe: bool = False,
+    pipeline_mode: str = "cascade",
+    policy: str = "disambiguation",
+    mask_backend: str = "hybrid",
+    vlm_batch_size: int = 4,
+    parser_mode: str = "rule",
+    distractors_arg: str = "",
+    enable_tier2: bool = False,
+    debug_caption: bool = False,
+    record_trial: bool = False,
+):
     global T_CAM_WRIST, TARGET_DESC, YOLO_CLASS_ID, TARGET_CLASS_IDS, _VLM_VERIFIER, HEADLESS
+
+    if pipeline_mode == "cascade" and not _CASCADE_AVAILABLE:
+        raise RuntimeError(f"perception_cascade unavailable: {_CASCADE_IMPORT_ERROR}")
 
     if headless:
         HEADLESS = True
     else:
         _init_display_mode()
-    print("🚀 Initialising SO-ARM101 RealSense D405 + AnyGrasp Pick-and-Place Pipeline...")
+    print(f"🚀 Initialising SO-ARM101 Pick-and-Place Pipeline [mode={pipeline_mode}, policy={policy}, mask={mask_backend}]...")
 
     T_CAM_WRIST = load_hand_eye_calibration(calib_path, strict=False)
 
@@ -3471,27 +3553,50 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
             import readline  # noqa: F401  # Enables clean backspace across long lines on Linux
         except ImportError:
             pass
-        print(f"\n🎯 Enter object to grab (e.g. 'bottle', 'crushed bottle', 'red ball') [default '{TARGET_DESC}']:")
+        print(f"\n🎯 Enter object query (e.g. 'deformed item', 'blue crumpled target') [default '{TARGET_DESC}']:")
         target_in = input("   > ").strip()
         if target_in:
             TARGET_DESC = target_in
 
+    # Startup-only target compilation (before CUDA models load VRAM)
+    target_spec = None
+    cli_distractors = [d.strip() for d in distractors_arg.split(",") if d.strip()] if distractors_arg else []
+    if pipeline_mode == "cascade":
+        cache_dir = "/root/ros2_ws/logs" if os.path.exists("/root/ros2_ws/logs") else os.path.join(_SELF_SCRIPTS_DIR, "logs")
+        cache_file = os.path.join(cache_dir, "parsed_queries_cache.json")
+        target_spec = parse_query(
+            TARGET_DESC,
+            distractors=cli_distractors,
+            parser_mode=parser_mode,
+            llm_fn=_default_llm_parse_call if parser_mode == "llm" else None,
+            cache_path=cache_file,
+        )
+        print(f"   🧩 TargetSpec compiled [{target_spec.parser_mode}]: base_noun='{target_spec.base_noun}', distractors={target_spec.distractors}")
+        for f in target_spec.filters:
+            print(f"      - Filter [Tier {f.tier} | {f.kind} | {f.scope}]: {f.name}")
+
     if YOLO is None:
         raise RuntimeError("ultralytics package is not installed.")
 
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    model_paths = [
-        "/root/ros2_ws/models/yolov8s-worldv2.pt",
-        os.path.join(script_dir, "..", "models", "yolov8s-worldv2.pt"),
-        os.path.join(script_dir, "models", "yolov8s-worldv2.pt"),
-        "models/yolov8s-worldv2.pt",
-        "yolov8s-worldv2.pt",
-        "yolov8n-seg.pt",
-        "yolo11n-seg.pt",
-    ]
-    chosen_path = next((mp for mp in model_paths if os.path.exists(mp)), "/root/ros2_ws/models/yolov8s-worldv2.pt")
+    chosen_path = None
+    for cand_name in ("yolov8s-worldv2.pt", "yolov8n-seg.pt", "yolo11n-seg.pt"):
+        resolved = resolve_repo_model_path(cand_name) if _CASCADE_AVAILABLE else None
+        if resolved and os.path.exists(resolved):
+            chosen_path = resolved
+            break
+    if chosen_path is None:
+        chosen_path = "/root/ros2_ws/models/yolov8s-worldv2.pt"
     print(f"Loading YOLO model: {chosen_path}...")
     model = YOLO(chosen_path)
+
+    mobilesam_model = None
+    if pipeline_mode == "cascade" and mask_backend == "mobilesam":
+        msam_path = resolve_repo_model_path("mobile_sam.pt")
+        if msam_path and os.path.exists(msam_path):
+            print(f"Loading MobileSAM backend: {msam_path}...")
+            mobilesam_model = YOLO(msam_path)
+        else:
+            print("   ⚠️  mobile_sam.pt not found in repo models/; falling back automatically to hybrid mask backend.")
 
     for attr_target in (getattr(model, "model", None), model):
         if attr_target is not None:
@@ -3501,7 +3606,17 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
             except Exception:
                 pass
 
-    if "world" in chosen_path.lower() or hasattr(model, "set_classes"):
+    if pipeline_mode == "cascade":
+        if "world" in chosen_path.lower() or hasattr(model, "set_classes"):
+            cascade_classes = [target_spec.base_noun] + [d for d in target_spec.distractors if d != target_spec.base_noun]
+            model.set_classes(cascade_classes)
+            TARGET_CLASS_IDS = [0]
+            YOLO_CLASS_ID = 0
+            print(f"   🌍 Cascade YOLO-World classes={cascade_classes} (keeping class 0='{target_spec.base_noun}')")
+        else:
+            TARGET_CLASS_IDS = [YOLO_CLASS_ID]
+            print(f"   🎯 Standard YOLO targeting class {YOLO_CLASS_ID} ('{target_spec.base_noun}')")
+    elif "world" in chosen_path.lower() or hasattr(model, "set_classes"):
         base_noun, vlm_checks = extract_base_object_and_checks(TARGET_DESC)
         VOCAB_SYNONYMS = {
             "phone": ["cell phone", "smartphone", "phone", "mobile phone"],
@@ -3517,7 +3632,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
         model.set_classes(query_variants)
         TARGET_CLASS_IDS = list(range(len(query_variants)))
         YOLO_CLASS_ID = 0
-        print(f"   🌍 YOLO-World base='{base_noun}' synonyms={query_variants} | SmolVLM2 checks={len(vlm_checks)}")
+        print(f"   🌍 Legacy YOLO-World base='{base_noun}' synonyms={query_variants} | SmolVLM2 checks={len(vlm_checks)}")
         for ci, (pq, nq) in enumerate(vlm_checks, 1):
             print(f"      Check #{ci} (+) : {pq}")
             if nq is not None:
@@ -3555,14 +3670,28 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
         except Exception as e:
             print(f"   ⚠️ Contact-GraspNet warmup note: {e}")
 
+    cascade_vlm_backend = None
+    cascade_clip_backend = None
     if use_vlm:
         _VLM_VERIFIER = SmolVLM2Verifier()
         if not _VLM_VERIFIER.load():
-            _, _chk = extract_base_object_and_checks(TARGET_DESC)
-            if len(_chk) > 1:
-                print(f"⛔ Aborting: '{TARGET_DESC}' requires SmolVLM2 attribute verification, which failed to load.")
-                print("   Fix transformers version first or pass --no-vlm to bypass attribute checks.")
-                return
+            if pipeline_mode == "legacy":
+                _, _chk = extract_base_object_and_checks(TARGET_DESC)
+                if len(_chk) > 1:
+                    print(f"⛔ Aborting: '{TARGET_DESC}' requires SmolVLM2 attribute verification, which failed to load.")
+                    print("   Fix transformers version first or pass --no-vlm to bypass attribute checks.")
+                    return
+            elif any(f.tier >= 3 for f in target_spec.filters):
+                print("   ⚠️ SmolVLM2 failed to load; cascade will run Tier 1/2 only.")
+        else:
+            cascade_vlm_backend = _VLM_VERIFIER.get_cascade_backend()
+
+    if pipeline_mode == "cascade" and enable_tier2:
+        try:
+            cascade_clip_backend = CLIPTier2Backend()
+            print("   ✅ Tier 2 CLIP encoder ready (ViT-B/32)")
+        except Exception as e:
+            print(f"   ⚠️ Tier 2 CLIP unavailable ({e}); Tier 2 filters will defer to Tier 3.")
 
     try:
         robot = connect_robot()
@@ -3600,6 +3729,7 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
     sweep_pan = START_POS["shoulder_pan.pos"]
     rejection_cache = RejectionCache3D(radius_mm=180.0, vacate_s=4.0)
     research_log = ResearchTrialLogger(enabled=True)
+    trial_recorder = TrialRecorder(enabled=bool(record_trial and pipeline_mode == "cascade")) if _CASCADE_AVAILABLE else None
     _arm_is_stowed = [False]
 
     def _emergency_stow():
@@ -3664,181 +3794,377 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                 continue
             last_yolo_t = time.time()
 
-            results = detect_with_rotation(model, color, conf=YOLO_CONF, iou=0.55, target_class_ids=TARGET_CLASS_IDS, cycle_one_rotation=True)
-            target_box, target_box_idx, target_base_xyz = None, -1, None
+            if pipeline_mode == "cascade":
+                depth_raw, d_scale = cap.get_raw_depth()
+                intr_obj = getattr(cap, "_intrinsics", None)
+                intr_dict = {
+                    "fx": float(getattr(intr_obj, "fx", 385.0)),
+                    "fy": float(getattr(intr_obj, "fy", 385.0)),
+                    "cx": float(getattr(intr_obj, "ppx", w / 2.0)),
+                    "cy": float(getattr(intr_obj, "ppy", h / 2.0)),
+                    "width": int(w),
+                    "height": int(h),
+                }
+                q_scan = get_pos(robot)
+                t_ext0 = time.perf_counter()
+                all_cands, funnel_init = extract_candidates(
+                    rgb_bgr=color,
+                    depth_raw=depth_raw,
+                    depth_scale=d_scale,
+                    intrinsics=intr_dict,
+                    detector_model=model,
+                    target_spec=target_spec,
+                    conf_thresh=max(YOLO_CONF, 0.20),
+                    iou_thresh=0.55,
+                    mask_backend=mask_backend,
+                    mobilesam_model=mobilesam_model,
+                    height_thresh_mm=8.0,
+                    detect_fn=detect_with_rotation,
+                    cycle_one_rotation=True,
+                    T_cam_wrist=T_CAM_WRIST,
+                    q_joints=q_scan,
+                    fk_fn=forward_kinematics,
+                )
+                extract_ms = (time.perf_counter() - t_ext0) * 1000.0
 
-            raw_boxes = []
-            for i, box in enumerate(results[0].boxes):
-                if int(box.cls[0].item()) in TARGET_CLASS_IDS:
-                    bx1, by1, bx2, by2 = map(int, box.xyxy[0].tolist())
-                    raw_boxes.append((max(0, bx1), max(0, by1), min(w, bx2), min(h, by2), i, box))
-            merged_rects = merge_nearby_boxes([(b[0], b[1], b[2], b[3]) for b in raw_boxes], gap_px=18)
+                active_cands = []
+                for c in all_cands:
+                    if rejection_cache.mark_seen_or_check(c.centroid_base_mm, bbox=c.bbox):
+                        bx1, by1, bx2, by2 = c.bbox
+                        cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 128, 255), 2)
+                        cv2.putText(display, "REJECTED (CACHED)", (bx1, max(15, by1 - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 128, 255), 2)
+                    else:
+                        active_cands.append(c)
+                        bx1, by1, bx2, by2 = c.bbox
+                        cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 255, 0), 2)
 
-            for bx1, by1, bx2, by2 in merged_rects:
-                cx, cy = (bx1 + bx2) // 2, (by1 + by2) // 2
-                box_w, box_h = max(10, bx2 - bx1), max(10, by2 - by1)
+                rejection_cache.prune_vacated()
 
-                depth_sample = cap.get_xyz(cx, cy, search_w=box_w // 2, search_h=box_h // 2)
-                if depth_sample is None:
-                    for sx, sy in [
-                        (bx1 + box_w // 4, by1 + box_h // 4), (bx1 + 3 * box_w // 4, by1 + box_h // 4),
-                        (bx1 + box_w // 4, by1 + 3 * box_h // 4), (bx1 + 3 * box_w // 4, by1 + 3 * box_h // 4),
-                        (bx1 + box_w // 2, by1 + box_h // 4), (bx1 + box_w // 2, by1 + 3 * box_h // 4),
-                    ]:
-                        depth_sample = cap.get_xyz(sx, sy, search_w=max(10, box_w // 3), search_h=max(10, box_h // 3))
-                        if depth_sample is not None:
-                            break
-                if depth_sample is None:
-                    cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 0, 255), 2)
-                    cv2.putText(display, "OUT OF DEPTH FOV", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+                if not active_cands:
+                    if STATE == "SEARCHING" and SWEEP_ON_SEARCH:
+                        sweep_pan += sweep_dir * SEARCH_SWEEP_SPEED
+                        pan_r, pan_l = START_POS["shoulder_pan.pos"] + SEARCH_SWEEP_RANGE, START_POS["shoulder_pan.pos"] - SEARCH_SWEEP_RANGE
+                        if sweep_pan >= pan_r:
+                            sweep_pan, sweep_dir = pan_r, -1.0
+                        elif sweep_pan <= pan_l:
+                            sweep_pan, sweep_dir = pan_l, 1.0
+                        sweep_cmd = dict(START_POS)
+                        sweep_cmd["shoulder_pan.pos"] = sweep_pan
+                        robot.send_action(sweep_cmd)
+                    _show_frame("Picker Vision", _make_vis(display, depth_colormap))
+                    if not HEADLESS:
+                        cv2.waitKey(1)
                     continue
 
-                cand_base_xyz = depth_to_arm_target(depth_sample, robot, penetration_mm=0.0, verbose=False)
-                if rejection_cache.mark_seen_or_check(cand_base_xyz, bbox=(bx1, by1, bx2, by2)):
-                    cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 128, 255), 2)
-                    cv2.putText(display, "REJECTED (CACHED)", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 128, 255), 2)
-                    continue
-
-                # Match first raw box inside merged rect for optional mask polygon
-                best_raw = next((b for b in raw_boxes if b[0] >= bx1 and b[1] >= by1 and b[2] <= bx2 and b[3] <= by2), None)
-                target_box = (bx1, by1, bx2, by2)
-                target_box_idx = best_raw[4] if best_raw is not None else -1
-                target_base_xyz = cand_base_xyz
-                cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 255, 0), 2)
-                cv2.putText(display, f"YOLO: {TARGET_DESC}", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
-                break
-
-            rejection_cache.prune_vacated()
-
-            if target_box is None:
-                if STATE == "SEARCHING" and SWEEP_ON_SEARCH:
-                    sweep_pan += sweep_dir * SEARCH_SWEEP_SPEED
-                    pan_r, pan_l = START_POS["shoulder_pan.pos"] + SEARCH_SWEEP_RANGE, START_POS["shoulder_pan.pos"] - SEARCH_SWEEP_RANGE
-                    if sweep_pan >= pan_r:
-                        sweep_pan, sweep_dir = pan_r, -1.0
-                    elif sweep_pan <= pan_l:
-                        sweep_pan, sweep_dir = pan_l, 1.0
-                    sweep_cmd = dict(START_POS)
-                    sweep_cmd["shoulder_pan.pos"] = sweep_pan
-                    robot.send_action(sweep_cmd)
                 _show_frame("Picker Vision", _make_vis(display, depth_colormap))
                 if not HEADLESS:
                     cv2.waitKey(1)
-                continue
 
-            x1, y1, x2, y2 = target_box
-            x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
+                # Non-blocking worker thread for cascade filter so main X11 preview stays live
+                use_dbg_cap = bool(debug_caption or describe)
+                cas_out: Dict[str, Any] = {"sel": None, "err": None}
+                vlm_t0 = time.perf_counter()
 
-            seg_mask = None
-            if results[0].masks is not None and 0 <= target_box_idx < len(results[0].masks.xy):
-                seg_mask = np.zeros(color.shape[:2], dtype=np.uint8)
-                cv2.fillPoly(seg_mask, [results[0].masks.xy[target_box_idx].astype(np.int32)], 255)
-            obj_px, obj_py = find_optimal_grasp_point(seg_mask, (x1, y1, x2, y2), TARGET_DESC, frame=color)
-
-            cv2.rectangle(display, (x1, y1), (x2, y2), (0, 255, 255), 2)
-            cv2.circle(display, (obj_px, obj_py), 6, (0, 255, 0), -1)
-            cv2.putText(display, f"YOLO: {TARGET_DESC}", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-
-            # Tight-but-complete crop when YOLO already boxed the full object; pad more only on small fragments
-            bw, bh = (x2 - x1), (y2 - y1)
-            pad_x = max(20, int(0.15 * bw)) if (bw >= 80 and bh >= 80) else max(70, int(0.50 * bw))
-            pad_y = max(20, int(0.15 * bh)) if (bw >= 80 and bh >= 80) else max(70, int(0.50 * bh))
-            vx1, vy1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
-            vx2, vy2 = min(w, x2 + pad_x), min(h, y2 + pad_y)
-            _show_frame("Picker Vision", _make_vis(display, depth_colormap))
-            if not HEADLESS:
-                cv2.waitKey(1)
-
-            # Stage 0 Attribute Verification (background VLM thread so main X11 preview stays live at 30 FPS)
-            crop = color[vy1:vy2, vx1:vx2].copy()
-            vlm_t0 = time.perf_counter()
-            if crop.size == 0:
-                vlm_ok, vlm_meta = False, {"passed": False, "status": "empty_crop"}
-            else:
-                vlm_out: Dict[str, Any] = {"res": None, "err": None}
-
-                def _run_vlm():
+                def _run_cascade():
                     try:
-                        vlm_out["res"] = verify_target_attributes(crop, TARGET_DESC, describe=describe)
+                        cas_out["sel"] = filter_candidates(
+                            candidates=active_cands,
+                            target_spec=target_spec,
+                            rgb_bgr=color,
+                            vlm_backend=cascade_vlm_backend,
+                            clip_backend=cascade_clip_backend,
+                            policy=policy,
+                            enable_tier2=enable_tier2,
+                            vlm_batch_size=vlm_batch_size,
+                            debug_caption=use_dbg_cap,
+                            n_raw=funnel_init.get("N_raw", len(all_cands)),
+                        )
                     except Exception as exc:
-                        vlm_out["err"] = exc
+                        cas_out["err"] = exc
 
-                vt = threading.Thread(target=_run_vlm, daemon=True)
-                vt.start()
-                while vt.is_alive():
+                ct = threading.Thread(target=_run_cascade, daemon=True)
+                ct.start()
+                while ct.is_alive():
                     c_live, has_d_live, dmap_live = cap.read()
                     if c_live is not None and has_d_live:
                         live_disp = c_live.copy()
-                        cv2.rectangle(live_disp, (x1, y1), (x2, y2), (255, 200, 0), 2)
+                        for cand in active_cands:
+                            cv2.rectangle(live_disp, (cand.bbox[0], cand.bbox[1]), (cand.bbox[2], cand.bbox[3]), (255, 200, 0), 2)
                         cv2.putText(
                             live_disp,
-                            f"VERIFYING (SmolVLM2)... {time.perf_counter() - vlm_t0:.1f}s",
+                            f"CASCADE [{policy}] N={len(active_cands)} ({time.perf_counter() - vlm_t0:.1f}s)",
                             (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 200, 0), 2,
                         )
                         _show_frame("Picker Vision", _make_vis(live_disp, dmap_live))
                     if not HEADLESS:
                         cv2.waitKey(1)
-                    vt.join(timeout=0.03)
-                if vlm_out["err"] is not None:
-                    raise vlm_out["err"]
-                vlm_ok, vlm_meta = vlm_out["res"]
-            rejection_cache.shift_timestamps(time.perf_counter() - vlm_t0)
+                    ct.join(timeout=0.03)
+                if cas_out["err"] is not None:
+                    raise cas_out["err"]
+                sel = cas_out["sel"]
+                rejection_cache.shift_timestamps(time.perf_counter() - vlm_t0)
 
-            if not vlm_ok:
-                cache_xyz = target_base_xyz
-                if cache_xyz is None:
-                    rej_cam = cap.get_xyz((x1 + x2) // 2, (y1 + y2) // 2, search_w=20, search_h=20)
-                    cache_xyz = depth_to_arm_target(rej_cam, robot, penetration_mm=0.0, verbose=False) if rej_cam is not None else None
-                rejection_cache.add(cache_xyz, reason=TARGET_DESC, bbox=(x1, y1, x2, y2))
-                print("⛔ [STEP: Stage 0 Decision] REJECTED by SmolVLM2 — caching rejection & resuming live preview.")
-                research_log.log_trial({
-                    "target_desc": TARGET_DESC, "bbox": [x1, y1, x2, y2], "outcome": "REJECTED_VLM",
-                    "rej_base_mm": list(cache_xyz) if cache_xyz else None, "vlm": vlm_meta,
-                }, crop_bgr=crop)
-                STATE = "SEARCHING"
-                continue
+                fc = sel.funnel_counts
+                print(
+                    f"\n🧭 [Cascade | policy={policy}] Funnel: raw={fc['N_raw']} -> base={fc['N_base']} -> "
+                    f"T1={fc['N_tier1']} -> T2={fc['N_tier2']} -> T3={fc['N_tier3']} | "
+                    f"status={sel.status} early_exit={sel.early_exit} total={sel.latencies_ms['total_semantic_ms']:.1f}ms"
+                )
+                for tl in sel.tier3_logits:
+                    print(
+                        f"   Tier3 cand#{tl.candidate_id} [{tl.filter_name}|{tl.scope}]: "
+                        f"P1(A)={tl.p_pass1_a * 100:.1f}% P2(B)={tl.p_pass2_b * 100:.1f}% -> log_odds={tl.debiased_log_odds:+.3f}"
+                    )
+                if use_dbg_cap and sel.debug_captions:
+                    for cid_k, cap_txt in sel.debug_captions.items():
+                        print(f"   📝 [Debug Caption cand#{cid_k}]: {cap_txt}")
 
-            # Step 1: Visual servoing alignment in scan posture
-            print(f"\n🎯 [STEP: Stage 1 — Visual Servoing Alignment] Aligning arm to '{TARGET_DESC}' (scan pose)...")
-            tracker = ObjectTracker()
-            tracker.lock_on(color, x1, y1, x2, y2)
-            aligned, final_pixel = align_arm(robot, cap, model, tracker)
-            if not aligned or final_pixel is None:
-                print("❌ [STEP: Stage 1 Failed] Alignment failed — restarting search")
-                research_log.log_trial({
-                    "target_desc": TARGET_DESC, "bbox": [x1, y1, x2, y2], "outcome": "ALIGN_FAILED",
-                    "vlm": vlm_meta,
-                }, crop_bgr=crop)
-                smooth_move(robot, START_POS, step_size=2.0, step_delay=0.03)
-                STATE = "SEARCHING"
-                continue
+                if trial_recorder is not None:
+                    trial_recorder.record_trial(
+                        rgb_bgr=color,
+                        depth_raw=depth_raw,
+                        depth_scale=d_scale,
+                        intrinsics=intr_dict,
+                        q_current=q_scan,
+                        T_cam_wrist=T_CAM_WRIST,
+                        target_spec=target_spec,
+                        candidates=active_cands,
+                        selection=sel,
+                        pipeline_mode="cascade",
+                        extract_ms=extract_ms,
+                    )
 
-            STATE = "GRABBING"
-            time.sleep(0.15)
+                if sel.winner is None:
+                    for rej_c in active_cands:
+                        rejection_cache.add(rej_c.centroid_base_mm, reason=target_spec.raw_query, bbox=rej_c.bbox)
+                    STATE = "SEARCHING"
+                    continue
 
-            color_aligned, seg_mask = None, None
-            best_box = tracker.last_box if tracker.last_box is not None else (x1, y1, x2, y2)
-            for _ in range(3):
-                c_snap, _, _ = cap.read()
-                if c_snap is not None:
-                    color_aligned = c_snap
-                    res_snap = detect_with_rotation(model, color_aligned, conf=YOLO_CONF, iou=0.45, target_class_ids=TARGET_CLASS_IDS)
-                    found_snap, _, _, _ = tracker.detect(color_aligned, res_snap, TARGET_CLASS_IDS)
-                    if found_snap and tracker.last_box is not None:
-                        best_box = tracker.last_box
-                        if tracker.last_mask_polygon is not None:
-                            h_s, w_s = color_aligned.shape[:2]
-                            m = np.zeros((h_s, w_s), dtype=np.uint8)
-                            cv2.fillPoly(m, [tracker.last_mask_polygon.astype(np.int32)], 255)
-                            if int(np.sum(m == 255)) <= int(h_s * w_s * 0.15):
-                                seg_mask = m
-                time.sleep(0.02)
+                winner_mask, winner_box = build_target_mask(sel.winner, color.shape[:2])
+                x1, y1, x2, y2 = winner_box
+                crop = color[max(0, y1):min(h, y2), max(0, x1):min(w, x2)].copy()
+                vlm_meta = sel.to_metrics_dict()
 
-            if color_aligned is None:
-                color_aligned, _, _ = cap.read()
-            h_a, w_a = color_aligned.shape[:2]
-            x1_a, y1_a = max(0, best_box[0]), max(0, best_box[1])
-            x2_a, y2_a = min(w_a, best_box[2]), min(h_a, best_box[3])
+                print(f"\n🎯 [STEP: Stage 1 — Visual Servoing Alignment] Locking winner cand#{sel.winner.candidate_id} box={winner_box}...")
+                tracker = ObjectTracker()
+                tracker.lock_on(color, x1, y1, x2, y2, centroid_base_mm=sel.winner.centroid_base_mm)
+                aligned, final_pixel = align_arm(robot, cap, model, tracker, target_class_ids=[0])
+                if not aligned or final_pixel is None:
+                    print("❌ [STEP: Stage 1 Failed] Alignment failed — restarting search")
+                    research_log.log_trial({
+                        "target_desc": TARGET_DESC, "bbox": [x1, y1, x2, y2], "outcome": "ALIGN_FAILED",
+                        "vlm": vlm_meta,
+                    }, crop_bgr=crop)
+                    smooth_move(robot, START_POS, step_size=2.0, step_delay=0.03)
+                    STATE = "SEARCHING"
+                    continue
+
+                STATE = "GRABBING"
+                time.sleep(0.15)
+                color_aligned = None
+                best_box = tracker.last_box if tracker.last_box is not None else winner_box
+                for _ in range(3):
+                    c_snap, _, _ = cap.read()
+                    if c_snap is not None:
+                        color_aligned = c_snap
+                        res_snap = detect_with_rotation(model, color_aligned, conf=max(0.09, YOLO_CONF * 0.65), iou=0.45, target_class_ids=[0])
+                        found_snap, _, _, _ = tracker.detect(color_aligned, res_snap, [0], cap=cap, robot=robot)
+                        if found_snap and tracker.last_box is not None:
+                            best_box = tracker.last_box
+                    time.sleep(0.02)
+
+                if color_aligned is None:
+                    color_aligned, _, _ = cap.read()
+                depth_al, d_scale_al = cap.get_raw_depth()
+                h_a, w_a = color_aligned.shape[:2]
+                x1_a, y1_a = max(0, best_box[0]), max(0, best_box[1])
+                x2_a, y2_a = min(w_a, best_box[2]), min(h_a, best_box[3])
+                aligned_m, aligned_m_src, _ = extract_hybrid_mask(
+                    rgb_bgr=color_aligned,
+                    depth_raw=depth_al,
+                    depth_scale=d_scale_al,
+                    bbox=(x1_a, y1_a, x2_a, y2_a),
+                    height_thresh_mm=8.0,
+                    mask_backend=mask_backend,
+                    mobilesam_model=mobilesam_model,
+                )
+                seg_mask, locked_clean = build_target_mask(
+                    Candidate(candidate_id=sel.winner.candidate_id, bbox=(x1_a, y1_a, x2_a, y2_a), raw_class=target_spec.base_noun, class_id=0, confidence=sel.winner.confidence, mask=aligned_m, mask_source=aligned_m_src),
+                    color_aligned.shape[:2],
+                )
+                x1_a, y1_a, x2_a, y2_a = locked_clean
+            else:
+                results = detect_with_rotation(model, color, conf=YOLO_CONF, iou=0.55, target_class_ids=TARGET_CLASS_IDS, cycle_one_rotation=True)
+                target_box, target_box_idx, target_base_xyz = None, -1, None
+
+                raw_boxes = []
+                for i, box in enumerate(results[0].boxes):
+                    if int(box.cls[0].item()) in TARGET_CLASS_IDS:
+                        bx1, by1, bx2, by2 = map(int, box.xyxy[0].tolist())
+                        raw_boxes.append((max(0, bx1), max(0, by1), min(w, bx2), min(h, by2), i, box))
+                merged_rects = merge_nearby_boxes([(b[0], b[1], b[2], b[3]) for b in raw_boxes], gap_px=18)
+
+                for bx1, by1, bx2, by2 in merged_rects:
+                    cx, cy = (bx1 + bx2) // 2, (by1 + by2) // 2
+                    box_w, box_h = max(10, bx2 - bx1), max(10, by2 - by1)
+
+                    depth_sample = cap.get_xyz(cx, cy, search_w=box_w // 2, search_h=box_h // 2)
+                    if depth_sample is None:
+                        for sx, sy in [
+                            (bx1 + box_w // 4, by1 + box_h // 4), (bx1 + 3 * box_w // 4, by1 + box_h // 4),
+                            (bx1 + box_w // 4, by1 + 3 * box_h // 4), (bx1 + 3 * box_w // 4, by1 + 3 * box_h // 4),
+                            (bx1 + box_w // 2, by1 + box_h // 4), (bx1 + box_w // 2, by1 + 3 * box_h // 4),
+                        ]:
+                            depth_sample = cap.get_xyz(sx, sy, search_w=max(10, box_w // 3), search_h=max(10, box_h // 3))
+                            if depth_sample is not None:
+                                break
+                    if depth_sample is None:
+                        cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 0, 255), 2)
+                        cv2.putText(display, "OUT OF DEPTH FOV", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+                        continue
+
+                    cand_base_xyz = depth_to_arm_target(depth_sample, robot, penetration_mm=0.0, verbose=False)
+                    if rejection_cache.mark_seen_or_check(cand_base_xyz, bbox=(bx1, by1, bx2, by2)):
+                        cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 128, 255), 2)
+                        cv2.putText(display, "REJECTED (CACHED)", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 128, 255), 2)
+                        continue
+
+                    best_raw = next((b for b in raw_boxes if b[0] >= bx1 and b[1] >= by1 and b[2] <= bx2 and b[3] <= by2), None)
+                    target_box = (bx1, by1, bx2, by2)
+                    target_box_idx = best_raw[4] if best_raw is not None else -1
+                    target_base_xyz = cand_base_xyz
+                    cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 255, 0), 2)
+                    cv2.putText(display, f"YOLO: {TARGET_DESC}", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+                    break
+
+                rejection_cache.prune_vacated()
+
+                if target_box is None:
+                    if STATE == "SEARCHING" and SWEEP_ON_SEARCH:
+                        sweep_pan += sweep_dir * SEARCH_SWEEP_SPEED
+                        pan_r, pan_l = START_POS["shoulder_pan.pos"] + SEARCH_SWEEP_RANGE, START_POS["shoulder_pan.pos"] - SEARCH_SWEEP_RANGE
+                        if sweep_pan >= pan_r:
+                            sweep_pan, sweep_dir = pan_r, -1.0
+                        elif sweep_pan <= pan_l:
+                            sweep_pan, sweep_dir = pan_l, 1.0
+                        sweep_cmd = dict(START_POS)
+                        sweep_cmd["shoulder_pan.pos"] = sweep_pan
+                        robot.send_action(sweep_cmd)
+                    _show_frame("Picker Vision", _make_vis(display, depth_colormap))
+                    if not HEADLESS:
+                        cv2.waitKey(1)
+                    continue
+
+                x1, y1, x2, y2 = target_box
+                x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
+
+                seg_mask = None
+                if results[0].masks is not None and 0 <= target_box_idx < len(results[0].masks.xy):
+                    seg_mask = np.zeros(color.shape[:2], dtype=np.uint8)
+                    cv2.fillPoly(seg_mask, [results[0].masks.xy[target_box_idx].astype(np.int32)], 255)
+                obj_px, obj_py = find_optimal_grasp_point(seg_mask, (x1, y1, x2, y2), TARGET_DESC, frame=color)
+
+                cv2.rectangle(display, (x1, y1), (x2, y2), (0, 255, 255), 2)
+                cv2.circle(display, (obj_px, obj_py), 6, (0, 255, 0), -1)
+                cv2.putText(display, f"YOLO: {TARGET_DESC}", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+
+                bw, bh = (x2 - x1), (y2 - y1)
+                pad_x = max(20, int(0.15 * bw)) if (bw >= 80 and bh >= 80) else max(70, int(0.50 * bw))
+                pad_y = max(20, int(0.15 * bh)) if (bw >= 80 and bh >= 80) else max(70, int(0.50 * bh))
+                vx1, vy1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
+                vx2, vy2 = min(w, x2 + pad_x), min(h, y2 + pad_y)
+                _show_frame("Picker Vision", _make_vis(display, depth_colormap))
+                if not HEADLESS:
+                    cv2.waitKey(1)
+
+                crop = color[vy1:vy2, vx1:vx2].copy()
+                vlm_t0 = time.perf_counter()
+                if crop.size == 0:
+                    vlm_ok, vlm_meta = False, {"passed": False, "status": "empty_crop"}
+                else:
+                    vlm_out = {"res": None, "err": None}
+
+                    def _run_vlm():
+                        try:
+                            vlm_out["res"] = verify_target_attributes(crop, TARGET_DESC, describe=bool(describe or debug_caption))
+                        except Exception as exc:
+                            vlm_out["err"] = exc
+
+                    vt = threading.Thread(target=_run_vlm, daemon=True)
+                    vt.start()
+                    while vt.is_alive():
+                        c_live, has_d_live, dmap_live = cap.read()
+                        if c_live is not None and has_d_live:
+                            live_disp = c_live.copy()
+                            cv2.rectangle(live_disp, (x1, y1), (x2, y2), (255, 200, 0), 2)
+                            cv2.putText(
+                                live_disp,
+                                f"VERIFYING (SmolVLM2)... {time.perf_counter() - vlm_t0:.1f}s",
+                                (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 200, 0), 2,
+                            )
+                            _show_frame("Picker Vision", _make_vis(live_disp, dmap_live))
+                        if not HEADLESS:
+                            cv2.waitKey(1)
+                        vt.join(timeout=0.03)
+                    if vlm_out["err"] is not None:
+                        raise vlm_out["err"]
+                    vlm_ok, vlm_meta = vlm_out["res"]
+                rejection_cache.shift_timestamps(time.perf_counter() - vlm_t0)
+
+                if not vlm_ok:
+                    cache_xyz = target_base_xyz
+                    if cache_xyz is None:
+                        rej_cam = cap.get_xyz((x1 + x2) // 2, (y1 + y2) // 2, search_w=20, search_h=20)
+                        cache_xyz = depth_to_arm_target(rej_cam, robot, penetration_mm=0.0, verbose=False) if rej_cam is not None else None
+                    rejection_cache.add(cache_xyz, reason=TARGET_DESC, bbox=(x1, y1, x2, y2))
+                    print("⛔ [STEP: Stage 0 Decision] REJECTED by SmolVLM2 — caching rejection & resuming live preview.")
+                    research_log.log_trial({
+                        "target_desc": TARGET_DESC, "bbox": [x1, y1, x2, y2], "outcome": "REJECTED_VLM",
+                        "rej_base_mm": list(cache_xyz) if cache_xyz else None, "vlm": vlm_meta,
+                    }, crop_bgr=crop)
+                    STATE = "SEARCHING"
+                    continue
+
+                print(f"\n🎯 [STEP: Stage 1 — Visual Servoing Alignment] Aligning arm to '{TARGET_DESC}' (scan pose)...")
+                tracker = ObjectTracker()
+                tracker.lock_on(color, x1, y1, x2, y2, centroid_base_mm=target_base_xyz)
+                aligned, final_pixel = align_arm(robot, cap, model, tracker)
+                if not aligned or final_pixel is None:
+                    print("❌ [STEP: Stage 1 Failed] Alignment failed — restarting search")
+                    research_log.log_trial({
+                        "target_desc": TARGET_DESC, "bbox": [x1, y1, x2, y2], "outcome": "ALIGN_FAILED",
+                        "vlm": vlm_meta,
+                    }, crop_bgr=crop)
+                    smooth_move(robot, START_POS, step_size=2.0, step_delay=0.03)
+                    STATE = "SEARCHING"
+                    continue
+
+                STATE = "GRABBING"
+                time.sleep(0.15)
+
+                color_aligned, seg_mask = None, None
+                best_box = tracker.last_box if tracker.last_box is not None else (x1, y1, x2, y2)
+                for _ in range(3):
+                    c_snap, _, _ = cap.read()
+                    if c_snap is not None:
+                        color_aligned = c_snap
+                        res_snap = detect_with_rotation(model, color_aligned, conf=YOLO_CONF, iou=0.45, target_class_ids=TARGET_CLASS_IDS)
+                        found_snap, _, _, _ = tracker.detect(color_aligned, res_snap, TARGET_CLASS_IDS, cap=cap, robot=robot)
+                        if found_snap and tracker.last_box is not None:
+                            best_box = tracker.last_box
+                            if tracker.last_mask_polygon is not None:
+                                h_s, w_s = color_aligned.shape[:2]
+                                m = np.zeros((h_s, w_s), dtype=np.uint8)
+                                cv2.fillPoly(m, [tracker.last_mask_polygon.astype(np.int32)], 255)
+                                if int(np.sum(m == 255)) <= int(h_s * w_s * 0.15):
+                                    seg_mask = m
+                    time.sleep(0.02)
+
+                if color_aligned is None:
+                    color_aligned, _, _ = cap.read()
+                h_a, w_a = color_aligned.shape[:2]
+                x1_a, y1_a = max(0, best_box[0]), max(0, best_box[1])
+                x2_a, y2_a = min(w_a, best_box[2]), min(h_a, best_box[3])
             obj_px, obj_py = int((x1_a + x2_a) / 2), int((y1_a + y2_a) / 2)
 
             grab_pos, final_target = None, None
@@ -3851,7 +4177,9 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
                 print("\n🧮 [STEP: Stage 2a — 6-DoF AnyGrasp Synthesis & Analytical IK]")
                 try:
                     anygrasp_j, anygrasp_plan = execute_tier2_anygrasp(
-                        robot=robot, cap=cap, locked_bbox=(x1_a, y1_a, x2_a, y2_a), target_desc=TARGET_DESC, seg_mask=seg_mask
+                        robot=robot, cap=cap, locked_bbox=(x1_a, y1_a, x2_a, y2_a),
+                        target_desc=(target_spec.base_noun if target_spec is not None else TARGET_DESC),
+                        seg_mask=seg_mask,
                     )
                     if anygrasp_j is not None and anygrasp_plan.get("success"):
                         grab_pos = anygrasp_j
@@ -4060,12 +4388,21 @@ def run_pick_loop(target_arg: Optional[str] = None, calib_path: Optional[str] = 
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Unified SO-ARM101 Automatic Pick-and-Place Pipeline (Option 4 + AnyGrasp + SmolVLM2)")
+    parser = argparse.ArgumentParser(description="Unified SO-ARM101 Automatic Pick-and-Place Pipeline (Cascade Sieve + AnyGrasp + SmolVLM2)")
     parser.add_argument("--target", type=str, default=None, help="Object description to grab (skips interactive prompt if set)")
     parser.add_argument("--calib", type=str, default=None, help="Path to hand_eye_calibration.yaml")
     parser.add_argument("--setup-smolvlm", action="store_true", help="Permanently download & cache SmolVLM2-500M-Video-Instruct")
-    parser.add_argument("--no-vlm", action="store_true", help="Disable SmolVLM2 Stage 0 attribute verification")
-    parser.add_argument("--describe", action="store_true", help="Print uncapped SmolVLM2 scene description for each detection (research logging)")
+    parser.add_argument("--no-vlm", action="store_true", help="Disable SmolVLM2 Tier 3 / Stage 0 attribute verification")
+    parser.add_argument("--pipeline", choices=["cascade", "legacy"], default="cascade", help="Select perception pipeline: cascade (default) or legacy baseline")
+    parser.add_argument("--policy", choices=["disambiguation", "strict"], default="disambiguation", help="Early-exit policy when N==1 after cheaper tiers")
+    parser.add_argument("--mask-backend", choices=["hybrid", "mobilesam"], default="hybrid", help="Candidate mask extraction backend")
+    parser.add_argument("--vlm-batch-size", type=int, default=4, help="Max VLM micro-batch size for Tier 3 inference (8 GB Jetson VRAM guard)")
+    parser.add_argument("--parser", choices=["rule", "llm"], default="rule", help="Target query parser mode (default: zero-VRAM rule compiler)")
+    parser.add_argument("--distractors", type=str, default="", help="Comma-separated YOLO-World distractor classes for class competition")
+    parser.add_argument("--enable-tier2", action="store_true", help="Enable optional CLIP Tier 2 filtering on material/texture attributes")
+    parser.add_argument("--debug-caption", action="store_true", help="Run uncapped debug scene captioning (off on normal hot path)")
+    parser.add_argument("--describe", action="store_true", help="Alias for --debug-caption / legacy Stage 0a description")
+    parser.add_argument("--record-trial", action="store_true", help="Save immutable offline replay trial bundles (rgb, depth, masks, logits)")
     parser.add_argument("--headless", action="store_true", help="Disable OpenCV X11 window display")
     parser.add_argument("--test-unit", action="store_true", help="Run offline kinematic unit tests")
     parser.add_argument("--benchmark", action="store_true", help="Run offline synthetic AnyGrasp pipeline benchmark")
@@ -4081,7 +4418,22 @@ def main():
         run_benchmark()
         return
 
-    run_pick_loop(target_arg=args.target, calib_path=args.calib, use_vlm=not args.no_vlm, headless=args.headless, describe=args.describe)
+    run_pick_loop(
+        target_arg=args.target,
+        calib_path=args.calib,
+        use_vlm=not args.no_vlm,
+        headless=args.headless,
+        describe=args.describe,
+        pipeline_mode=args.pipeline,
+        policy=args.policy,
+        mask_backend=args.mask_backend,
+        vlm_batch_size=args.vlm_batch_size,
+        parser_mode=args.parser,
+        distractors_arg=args.distractors,
+        enable_tier2=args.enable_tier2,
+        debug_caption=args.debug_caption,
+        record_trial=args.record_trial,
+    )
 
 
 if __name__ == "__main__":

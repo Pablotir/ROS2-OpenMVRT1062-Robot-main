@@ -3469,7 +3469,7 @@ def align_arm(robot, cap: RealSenseStream, model, tracker: ObjectTracker,
     start_grp = initial_pos.get("gripper.pos", 60.0)
 
     for frame_idx in range(effective_max):
-        color, _, _ = cap.read()
+        color, _, _ = cap.read(wait_new=True, timeout=0.05)
         h, w = color.shape[:2]
         frame_cx, frame_cy = (w // 2) + ALIGN_PAN_OFFSET, h // 2
 
@@ -3481,6 +3481,33 @@ def align_arm(robot, cap: RealSenseStream, model, tracker: ObjectTracker,
         if not has_hit:
             results = detect_with_rotation(model, color, conf=align_conf, iou=0.45, target_class_ids=cls_ids, cycle_one_rotation=False)
         found, center, _, src = tracker.detect(color, results, cls_ids, cap=cap, robot=robot)
+
+        # If full-frame detection missed the locked target (e.g. only saw an adjacent distractor),
+        # crop a generous ROI around tracker.last_box so the target has higher resolution & distractors are excluded.
+        if (not found or src == "hold") and tracker.last_box is not None:
+            lbx1, lby1, lbx2, lby2 = tracker.last_box
+            pad_px = 90
+            rx1, ry1 = max(0, lbx1 - pad_px), max(0, lby1 - pad_px)
+            rx2, ry2 = min(w, lbx2 + pad_px), min(h, lby2 + pad_px)
+            if (rx2 - rx1) >= 24 and (ry2 - ry1) >= 24:
+                roi_img = color[ry1:ry2, rx1:rx2]
+                roi_conf = min(align_conf, max(0.04, align_conf * 0.75))
+                roi_res = detect_with_rotation(model, roi_img, conf=roi_conf, iou=0.45, target_class_ids=cls_ids, cycle_one_rotation=False)
+                mapped_boxes = []
+                if roi_res and len(roi_res) > 0 and roi_res[0].boxes is not None:
+                    for b in roi_res[0].boxes:
+                        bx1, by1, bx2, by2 = map(float, b.xyxy[0].tolist())
+                        mapped_boxes.append(
+                            DetectionBox(
+                                [bx1 + rx1, by1 + ry1, bx2 + rx1, by2 + ry1],
+                                int(b.cls[0].item()),
+                                float(b.conf[0].item()) if getattr(b, "conf", None) is not None else roi_conf,
+                            )
+                        )
+                if mapped_boxes:
+                    f_roi, c_roi, _, s_roi = tracker.detect(color, [DetectionResult(mapped_boxes)], cls_ids, cap=cap, robot=robot)
+                    if f_roi and s_roi == "yolo":
+                        found, center, src = f_roi, c_roi, s_roi
 
         display = color.copy()
         if overlay_mask is not None and overlay_mask.shape[:2] == (h, w) and np.any(overlay_mask > 0):
@@ -3494,12 +3521,16 @@ def align_arm(robot, cap: RealSenseStream, model, tracker: ObjectTracker,
                 if abs(dx) > 2 or abs(dy) > 2:
                     M_shift = np.float32([[1, 0, dx], [0, 1, dy]])
                     draw_m = cv2.warpAffine(overlay_mask, M_shift, (w, h), flags=cv2.INTER_NEAREST)
-            m_bool = draw_m > 0
-            if np.any(m_bool):
-                ov = np.full_like(display, (0, 255, 80), dtype=np.uint8)
-                display[m_bool] = cv2.addWeighted(display, 0.65, ov, 0.35, 0.0)[m_bool]
-                cnts_a, _ = cv2.findContours(draw_m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                cv2.drawContours(display, cnts_a, -1, (0, 255, 80), 2)
+            nz_y, nz_x = np.where(draw_m > 0)
+            if len(nz_y) > 0:
+                my1, my2 = int(np.min(nz_y)), int(np.max(nz_y)) + 1
+                mx1, mx2 = int(np.min(nz_x)), int(np.max(nz_x)) + 1
+                d_roi = display[my1:my2, mx1:mx2]
+                m_roi_b = draw_m[my1:my2, mx1:mx2] > 0
+                ov_roi = np.full_like(d_roi, (0, 255, 80), dtype=np.uint8)
+                d_roi[m_roi_b] = cv2.addWeighted(d_roi, 0.65, ov_roi, 0.35, 0.0)[m_roi_b]
+                cnts_a, _ = cv2.findContours(draw_m[my1:my2, mx1:mx2], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(d_roi, cnts_a, -1, (0, 255, 80), 2)
         if overlay_label:
             cv2.putText(display, overlay_label, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 80), 2)
         cv2.line(display, (frame_cx - 20, frame_cy), (frame_cx + 20, frame_cy), (0, 0, 255), 1)
@@ -3508,12 +3539,11 @@ def align_arm(robot, cap: RealSenseStream, model, tracker: ObjectTracker,
 
         if not found:
             lost_streak += 1
-            cv2.putText(display, f"ALIGNING - lost ({lost_streak}/{ALIGN_LOST_GRACE})", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 100, 255), 2)
+            cv2.putText(display, f"ALIGNING - lost ({lost_streak}/{ALIGN_LOST_GRACE})", (10, 54), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 100, 255), 2)
             _show_frame("Picker Vision", display)
-            if not HEADLESS:
-                cv2.waitKey(1)
             if lost_streak >= ALIGN_LOST_GRACE:
-                if last_obj_pixel is not None and abs(last_obj_pixel[0] - frame_cx) <= 50 and abs(last_obj_pixel[1] - frame_cy) <= 50:
+                if last_obj_pixel is not None and abs(last_obj_pixel[0] - frame_cx) <= 100 and abs(last_obj_pixel[1] - frame_cy) <= 115:
+                    print(f"   ✅ Keeping locked target inside D405 FOV at {last_obj_pixel} after {frame_idx + 1} frames")
                     return True, last_obj_pixel
                 print(f"   ❌ Lost too long ({frame_idx + 1} frames) — restarting search")
                 return False, None
@@ -3524,15 +3554,21 @@ def align_arm(robot, cap: RealSenseStream, model, tracker: ObjectTracker,
         obj_px, obj_py = center
         last_obj_pixel = (obj_px, obj_py)
         pan_err, lift_err = obj_px - frame_cx, obj_py - frame_cy
+
+        # Never blindly slew the arm on stale 'hold' predictions (prevents pushing target off-frame)
+        if src == "hold":
+            centred_streak = 0
+            cv2.putText(display, f"ALIGNING - holding target", (10, 54), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 220, 255), 2)
+            cv2.circle(display, (obj_px, obj_py), 7, (0, 255, 255), -1)
+            _show_frame("Picker Vision", display)
+            time.sleep(0.025)
+            continue
+
         decay = float(np.clip(math.hypot(pan_err, lift_err) / 30.0, 0.35, 1.0))
 
         pan_cmd = float(np.clip(pan_err * ALIGN_PAN_K * decay, -ALIGN_MAX_PAN_DEG, ALIGN_MAX_PAN_DEG))
         wrist_cmd = float(np.clip(lift_err * ALIGN_WRIST_K * decay, -ALIGN_MAX_WRIST_DEG, ALIGN_MAX_WRIST_DEG))
         lift_cmd = float(np.clip(-lift_err * ALIGN_LIFT_K * decay, -ALIGN_MAX_LIFT_DEG, ALIGN_MAX_LIFT_DEG))
-        if src == "hold":
-            pan_cmd *= 0.4
-            wrist_cmd *= 0.4
-            lift_cmd *= 0.4
 
         cur = get_pos(robot)
         next_pan = float(np.clip(cur.get("shoulder_pan.pos", start_pan) + pan_cmd, PAN_MIN_DEG, PAN_MAX_DEG))
@@ -3556,12 +3592,9 @@ def align_arm(robot, cap: RealSenseStream, model, tracker: ObjectTracker,
             "gripper.pos": start_grp,
         })
 
-        src_color = (0, 255, 0) if src == "yolo" else (0, 255, 255)
-        cv2.circle(display, (obj_px, obj_py), 7, src_color, -1)
+        cv2.circle(display, (obj_px, obj_py), 7, (0, 255, 0), -1)
         cv2.line(display, (frame_cx, frame_cy), (obj_px, obj_py), (0, 255, 255), 1)
         _show_frame("Picker Vision", display)
-        if not HEADLESS:
-            cv2.waitKey(1)
 
     if last_obj_pixel is not None:
         return True, last_obj_pixel

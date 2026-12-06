@@ -1252,53 +1252,99 @@ def extract_base_object_and_checks(target_desc: str) -> Tuple[str, List[Tuple[st
 
 class RejectionCache3D:
     """
-    Caches rejected object centroids (arm base frame) + recent 2D bbox so YOLO-World
-    immediately skips them at live FPS without re-running SmolVLM2 every frame.
-    Clears automatically after vacate_s seconds once the object moves away.
+    Caches rejected object centroids (arm base frame) + tight object-only footprint
+    (binary bbox + physical 3D extent half-axes, zero extra margin) so nearby neighboring
+    objects are never swallowed. Clears after vacate_s or hard max_ttl_s.
     """
 
-    def __init__(self, radius_mm: float = 70.0, vacate_s: float = 4.0, max_ttl_s: float = 8.0):
+    def __init__(self, radius_mm: float = 35.0, vacate_s: float = 4.0, max_ttl_s: float = 8.0):
         self.radius_mm = radius_mm
         self.vacate_s = vacate_s
         self.max_ttl_s = max_ttl_s
-        # [x, y, z, last_seen_t, reason, bbox, created_t]
+        # [x, y, z, last_seen_t, reason, bbox, created_t, half_extents_xyz, ttl_s, pan_deg]
         self._entries: List[List[Any]] = []
 
+    @staticmethod
+    def _derive_half_extents(extent_mm: Optional[Tuple[float, float, float]], fallback_r: float) -> Tuple[float, float, float]:
+        if extent_mm is None:
+            r = max(12.0, min(40.0, float(fallback_r)))
+            return (r, r, max(20.0, r * 1.5))
+        ex, ey, ez = float(extent_mm[0]), float(extent_mm[1]), float(extent_mm[2])
+        return (
+            min(55.0, max(12.0, 0.45 * ex)),
+            min(55.0, max(12.0, 0.45 * ey)),
+            min(85.0, max(15.0, 0.50 * ez)),
+        )
+
+    @staticmethod
+    def _matches_entry(
+        e: List[Any],
+        xyz_base: Optional[Tuple[float, float, float]],
+        bbox: Optional[Tuple[int, int, int, int]],
+        pan_deg: Optional[float] = None,
+    ) -> bool:
+        e_bbox = e[5]
+        iou = compute_iou(list(bbox), list(e_bbox)) if (bbox is not None and e_bbox is not None) else None
+        if iou is not None and iou >= 0.45:
+            return True
+
+        # Stationary camera check: disjoint boxes on screen are distinct objects (never swallow neighbor)
+        e_pan = e[9] if len(e) > 9 else None
+        same_view = (pan_deg is None or e_pan is None or abs(float(pan_deg) - float(e_pan)) < 3.0)
+        if same_view and iou is not None and iou < 0.15:
+            return False
+
+        if xyz_base is not None and e[0] is not None:
+            hx, hy, hz = e[7] if (len(e) > 7 and e[7] is not None) else (30.0, 30.0, 45.0)
+            norm_d2 = (
+                ((xyz_base[0] - e[0]) / max(10.0, hx)) ** 2
+                + ((xyz_base[1] - e[1]) / max(10.0, hy)) ** 2
+                + ((xyz_base[2] - e[2]) / max(15.0, hz)) ** 2
+            )
+            return norm_d2 <= 1.0
+        return False
+
     def add(self, xyz_base: Optional[Tuple[float, float, float]], reason: str = "rejected",
-            bbox: Optional[Tuple[int, int, int, int]] = None):
+            bbox: Optional[Tuple[int, int, int, int]] = None,
+            extent_mm: Optional[Tuple[float, float, float]] = None,
+            ttl_s: Optional[float] = None,
+            pan_deg: Optional[float] = None):
         if xyz_base is None and bbox is None:
             return
         now = time.time()
+        half_ext = self._derive_half_extents(extent_mm, self.radius_mm)
+        entry_ttl = float(ttl_s) if ttl_s is not None else float(self.max_ttl_s)
         for e in self._entries:
-            hit_3d = (
-                xyz_base is not None and e[0] is not None
-                and math.sqrt((xyz_base[0] - e[0]) ** 2 + (xyz_base[1] - e[1]) ** 2 + (xyz_base[2] - e[2]) ** 2) <= self.radius_mm
-            )
-            hit_2d = (bbox is not None and e[5] is not None and compute_iou(list(bbox), list(e[5])) >= 0.55)
-            if hit_3d or hit_2d:
+            if self._matches_entry(e, xyz_base, bbox, pan_deg=pan_deg):
                 if xyz_base is not None:
                     e[0], e[1], e[2] = xyz_base[0], xyz_base[1], xyz_base[2]
                 e[3], e[4] = now, reason
                 if bbox is not None:
                     e[5] = tuple(bbox)
+                if extent_mm is not None and len(e) > 7:
+                    e[7] = half_ext
+                if len(e) > 8:
+                    e[8] = min(float(e[8]), entry_ttl)
+                if pan_deg is not None and len(e) > 9:
+                    e[9] = float(pan_deg)
                 return
         px = (xyz_base[0], xyz_base[1], xyz_base[2]) if xyz_base is not None else (None, None, None)
-        self._entries.append([px[0], px[1], px[2], now, reason, tuple(bbox) if bbox is not None else None, now])
+        self._entries.append([
+            px[0], px[1], px[2], now, reason,
+            tuple(bbox) if bbox is not None else None,
+            now, half_ext, entry_ttl, float(pan_deg) if pan_deg is not None else None,
+        ])
         if xyz_base is not None:
-            print(f"   🚫 Cached 3D rejection at ({xyz_base[0]:+.0f}, {xyz_base[1]:+.0f}, {xyz_base[2]:+.0f}) mm [{reason}]")
+            print(f"   🚫 Cached object-only rejection at ({xyz_base[0]:+.0f}, {xyz_base[1]:+.0f}, {xyz_base[2]:+.0f}) mm ext={tuple(round(v) for v in half_ext)} [{reason}]")
         else:
             print(f"   🚫 Cached 2D rejection at box={bbox} [{reason}]")
 
     def mark_seen_or_check(self, xyz_base: Optional[Tuple[float, float, float]],
-                           bbox: Optional[Tuple[int, int, int, int]] = None) -> bool:
+                           bbox: Optional[Tuple[int, int, int, int]] = None,
+                           pan_deg: Optional[float] = None) -> bool:
         now = time.time()
         for e in self._entries:
-            hit_3d = (
-                xyz_base is not None and e[0] is not None
-                and math.sqrt((xyz_base[0] - e[0]) ** 2 + (xyz_base[1] - e[1]) ** 2 + (xyz_base[2] - e[2]) ** 2) <= self.radius_mm
-            )
-            hit_2d = (bbox is not None and e[5] is not None and compute_iou(list(bbox), list(e[5])) >= 0.55)
-            if hit_3d or hit_2d:
+            if self._matches_entry(e, xyz_base, bbox, pan_deg=pan_deg):
                 e[3] = now
                 if bbox is not None:
                     e[5] = tuple(bbox)
@@ -1314,14 +1360,15 @@ class RejectionCache3D:
                     e[6] += delta_s
 
     def prune_vacated(self):
-        """Remove entries that have not been seen for >= vacate_s or exceeded max_ttl_s."""
+        """Remove entries that have not been seen for >= vacate_s or exceeded entry ttl."""
         if not self._entries:
             return
         now = time.time()
         kept = []
         for e in self._entries:
             created_t = e[6] if len(e) > 6 else e[3]
-            if (now - e[3]) <= self.vacate_s and (now - created_t) <= self.max_ttl_s:
+            ttl_lim = float(e[8]) if len(e) > 8 else float(self.max_ttl_s)
+            if (now - e[3]) <= self.vacate_s and (now - created_t) <= ttl_lim:
                 kept.append(e)
             else:
                 if e[0] is not None:
@@ -3806,10 +3853,12 @@ def run_pick_loop(
     last_yolo_t = 0.0
     _last_mask_log_t = 0.0
     _cached_only_backoff = False
+    _last_vis_cands: List[Any] = []
+    _last_cached_ids: set = set()
     STATE = "SEARCHING"
     sweep_dir = 1.0
     sweep_pan = START_POS["shoulder_pan.pos"]
-    rejection_cache = RejectionCache3D(radius_mm=70.0, vacate_s=4.0, max_ttl_s=8.0)
+    rejection_cache = RejectionCache3D(radius_mm=35.0, vacate_s=4.0, max_ttl_s=8.0)
     research_log = ResearchTrialLogger(enabled=True)
     trial_recorder = TrialRecorder(enabled=bool(record_trial and pipeline_mode == "cascade")) if _CASCADE_AVAILABLE else None
     _arm_is_stowed = [False]
@@ -3840,7 +3889,7 @@ def run_pick_loop(
 
     try:
         while True:
-            color, has_depth, depth_colormap = cap.read()
+            color, has_depth, depth_colormap = cap.read(wait_new=True, timeout=0.04)
             if color is None or not has_depth:
                 time.sleep(0.01)
                 continue
@@ -3869,13 +3918,12 @@ def run_pick_loop(
             if STATE == "SEARCHING":
                 cv2.putText(display, f"STATE: {STATE} | YOLO: {TARGET_DESC}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
 
-            yolo_interval = 0.14 if _cached_only_backoff else 0.033
+            yolo_interval = 0.25 if _cached_only_backoff else 0.05
             if time.time() - last_yolo_t < yolo_interval:
+                if _last_vis_cands:
+                    display = _draw_candidate_overlays(display, _last_vis_cands, cached_ids=_last_cached_ids)
                 _show_frame("Picker Vision", _make_vis(display, depth_colormap))
-                if not HEADLESS:
-                    cv2.waitKey(1)
                 continue
-            last_yolo_t = time.time()
 
             if pipeline_mode == "cascade":
                 depth_raw, d_scale = cap.get_raw_depth()
@@ -3909,16 +3957,20 @@ def run_pick_loop(
                     fk_fn=forward_kinematics,
                 )
                 extract_ms = (time.perf_counter() - t_ext0) * 1000.0
+                last_yolo_t = time.time()
+                scan_pan = q_scan.get("shoulder_pan.pos")
 
                 active_cands = []
                 cached_ids = set()
                 for c in all_cands:
-                    is_cached = rejection_cache.mark_seen_or_check(c.centroid_base_mm, bbox=c.bbox)
+                    is_cached = rejection_cache.mark_seen_or_check(c.centroid_base_mm, bbox=c.bbox, pan_deg=scan_pan)
                     if is_cached:
                         cached_ids.add(c.candidate_id)
                     else:
                         active_cands.append(c)
 
+                _last_vis_cands = list(all_cands)
+                _last_cached_ids = set(cached_ids)
                 display = _draw_candidate_overlays(display, all_cands, cached_ids=cached_ids)
                 _cached_only_backoff = bool(all_cands) and (not active_cands)
 
@@ -3948,13 +4000,9 @@ def run_pick_loop(
                         sweep_cmd["shoulder_pan.pos"] = sweep_pan
                         robot.send_action(sweep_cmd)
                     _show_frame("Picker Vision", _make_vis(display, depth_colormap))
-                    if not HEADLESS:
-                        cv2.waitKey(1)
                     continue
 
                 _show_frame("Picker Vision", _make_vis(display, depth_colormap))
-                if not HEADLESS:
-                    cv2.waitKey(1)
 
                 # Non-blocking worker thread for cascade filter so main X11 preview stays live
                 use_dbg_cap = bool(debug_caption or describe)
@@ -3983,7 +4031,7 @@ def run_pick_loop(
                 ct = threading.Thread(target=_run_cascade, daemon=True)
                 ct.start()
                 while ct.is_alive():
-                    c_live, has_d_live, dmap_live = cap.read()
+                    c_live, has_d_live, dmap_live = cap.read(wait_new=True, timeout=0.03)
                     if c_live is not None and has_d_live:
                         live_disp = _draw_candidate_overlays(
                             c_live,
@@ -3991,9 +4039,7 @@ def run_pick_loop(
                             banner_text=f"CASCADE [{policy}] N={len(active_cands)} ({time.perf_counter() - vlm_t0:.1f}s)",
                         )
                         _show_frame("Picker Vision", _make_vis(live_disp, dmap_live))
-                    if not HEADLESS:
-                        cv2.waitKey(1)
-                    ct.join(timeout=0.03)
+                    ct.join(timeout=0.01)
                 if cas_out["err"] is not None:
                     raise cas_out["err"]
                 sel = cas_out["sel"]
@@ -4030,8 +4076,18 @@ def run_pick_loop(
                     )
 
                 if sel.winner is None:
+                    rej_ttl = 2.5 if sel.status == "REJECTED_AMBIGUOUS" else None
                     for rej_c in active_cands:
-                        rejection_cache.add(rej_c.centroid_base_mm, reason=target_spec.raw_query, bbox=rej_c.bbox)
+                        rejection_cache.add(
+                            rej_c.centroid_base_mm,
+                            reason=target_spec.raw_query,
+                            bbox=rej_c.bbox,
+                            extent_mm=rej_c.extent_mm,
+                            ttl_s=rej_ttl,
+                            pan_deg=scan_pan,
+                        )
+                    _last_vis_cands = []
+                    _last_cached_ids = set()
                     STATE = "SEARCHING"
                     continue
 
@@ -4133,6 +4189,7 @@ def run_pick_loop(
                 if not HEADLESS:
                     cv2.waitKey(1)
             else:
+                last_yolo_t = time.time()
                 results = detect_with_rotation(model, color, conf=YOLO_CONF, iou=0.55, target_class_ids=TARGET_CLASS_IDS, cycle_one_rotation=True)
                 target_box, target_box_idx, target_base_xyz = None, -1, None
 

@@ -3262,13 +3262,16 @@ class ObjectTracker:
         self.last_area = None
         self.last_mask_polygon = None
         self.target_centroid_base = None
+        self.target_half_extents = (45.0, 45.0, 75.0)
         self.locked = False
         self.lost_frames = 0
         self.ema_alpha = ema_alpha
         self.max_memory_frames = max_memory_frames
         self.confirmed_frames = 0
 
-    def lock_on(self, frame, x1, y1, x2, y2, centroid_base_mm: Optional[Tuple[float, float, float]] = None):
+    def lock_on(self, frame, x1, y1, x2, y2,
+                centroid_base_mm: Optional[Tuple[float, float, float]] = None,
+                extent_mm: Optional[Tuple[float, float, float]] = None):
         fh, fw = frame.shape[:2]
         self.smooth_box = [float(x1), float(y1), float(x2), float(y2)]
         cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
@@ -3278,6 +3281,14 @@ class ObjectTracker:
         self.last_area = ((x2 - x1) / fw) * ((y2 - y1) / fh)
         self.last_mask_polygon = None
         self.target_centroid_base = tuple(float(v) for v in centroid_base_mm) if centroid_base_mm is not None else None
+        if extent_mm is not None:
+            self.target_half_extents = (
+                min(60.0, max(25.0, 0.55 * float(extent_mm[0]))),
+                min(60.0, max(25.0, 0.55 * float(extent_mm[1]))),
+                min(85.0, max(30.0, 0.60 * float(extent_mm[2]))),
+            )
+        else:
+            self.target_half_extents = (45.0, 45.0, 75.0)
         self.locked = True
         self.lost_frames = 0
         self.confirmed_frames = 1
@@ -3335,10 +3346,16 @@ class ObjectTracker:
                             + (c_base[1] - self.target_centroid_base[1]) ** 2
                             + (c_base[2] - self.target_centroid_base[2]) ** 2
                         )
-                        if d3 > 110.0:
+                        hx, hy, hz = self.target_half_extents
+                        norm_d2 = (
+                            ((c_base[0] - self.target_centroid_base[0]) / max(15.0, hx)) ** 2
+                            + ((c_base[1] - self.target_centroid_base[1]) / max(15.0, hy)) ** 2
+                            + ((c_base[2] - self.target_centroid_base[2]) / max(20.0, hz)) ** 2
+                        )
+                        if d3 > 65.0 or norm_d2 > 1.35:
                             dist_3d_ok = False
                         else:
-                            dist_3d_bonus = 0.25 * max(0.0, 1.0 - (d3 / 110.0))
+                            dist_3d_bonus = 0.25 * max(0.0, 1.0 - (d3 / 65.0))
 
             if not dist_3d_ok:
                 continue
@@ -3346,7 +3363,7 @@ class ObjectTracker:
             if self.smooth_box is not None:
                 iou = compute_iou(self.smooth_box, cand_box)
                 dist = math.hypot(cand_cx - (self.smooth_box[0] + self.smooth_box[2]) / 2.0, cand_cy - (self.smooth_box[1] + self.smooth_box[3]) / 2.0)
-                if iou >= 0.20 or (self.target_centroid_base is not None and dist_3d_bonus > 0.0) or dist < 85.0:
+                if iou >= 0.20 or dist < 75.0:
                     score = iou * 0.70 + max(0.0, 1.0 - (dist / float(fw))) * 0.20 + dist_3d_bonus
                     valid_candidates.append((score, cand_box, cand_area, poly))
             else:
@@ -3436,11 +3453,12 @@ def align_arm(robot, cap: RealSenseStream, model, tracker: ObjectTracker,
               max_frames: Optional[int] = None,
               target_class_ids: Optional[List[int]] = None,
               overlay_mask: Optional[np.ndarray] = None,
-              overlay_label: str = "") -> Tuple[bool, Optional[Tuple[int, int]]]:
+              overlay_label: str = "",
+              conf_thresh: Optional[float] = None) -> Tuple[bool, Optional[Tuple[int, int]]]:
     centred_streak, lost_streak = 0, 0
     last_obj_pixel = None
     effective_max = max_frames if max_frames is not None else ALIGN_MAX_FRAMES
-    align_conf = max(0.09, YOLO_CONF * 0.65)
+    align_conf = float(conf_thresh) if conf_thresh is not None else max(0.09, YOLO_CONF * 0.65)
     cls_ids = target_class_ids if target_class_ids is not None else TARGET_CLASS_IDS
 
     initial_pos = get_pos(robot)
@@ -4112,12 +4130,18 @@ def run_pick_loop(
 
                 win_lo = tier3_scores_map.get(sel.winner.candidate_id)
                 win_ov_lbl = f"ALIGNING #{sel.winner.candidate_id} {sel.winner.raw_class}" + (f" lo={win_lo:+.2f}" if win_lo is not None else "")
+                align_conf_cas = min(0.08, max(0.05, float(sel.winner.confidence) * 0.70))
                 print(f"\n🎯 [STEP: Stage 1 — Visual Servoing Alignment] Locking winner cand#{sel.winner.candidate_id} box={winner_box}...")
                 tracker = ObjectTracker()
-                tracker.lock_on(color, x1, y1, x2, y2, centroid_base_mm=sel.winner.centroid_base_mm)
+                tracker.lock_on(
+                    color, x1, y1, x2, y2,
+                    centroid_base_mm=sel.winner.centroid_base_mm,
+                    extent_mm=sel.winner.extent_mm,
+                )
                 aligned, final_pixel = align_arm(
                     robot, cap, model, tracker, target_class_ids=[0],
                     overlay_mask=winner_mask, overlay_label=win_ov_lbl,
+                    conf_thresh=align_conf_cas,
                 )
                 if not aligned or final_pixel is None:
                     print("❌ [STEP: Stage 1 Failed] Alignment failed — restarting search")
@@ -4137,7 +4161,7 @@ def run_pick_loop(
                     c_snap, _, _ = cap.read()
                     if c_snap is not None:
                         color_aligned = c_snap
-                        res_snap = detect_with_rotation(model, color_aligned, conf=max(0.09, YOLO_CONF * 0.65), iou=0.45, target_class_ids=[0])
+                        res_snap = detect_with_rotation(model, color_aligned, conf=align_conf_cas, iou=0.45, target_class_ids=[0])
                         found_snap, _, _, _ = tracker.detect(color_aligned, res_snap, [0], cap=cap, robot=robot)
                         if found_snap and tracker.last_box is not None:
                             best_box = tracker.last_box

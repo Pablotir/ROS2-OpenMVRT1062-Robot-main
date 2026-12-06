@@ -174,8 +174,23 @@ class TestHybridMaskingAndFragments(unittest.TestCase):
         separated = merge_same_object_fragments([
             (40, 60, 120, 200, 0.9),
             (150, 60, 230, 200, 0.85),
+            (35, 58, 235, 204, 0.09),  # Composite multi-object mega-box must be suppressed
         ])
         self.assertEqual(len(separated), 2)
+
+        # Slanted perspective 1/Z plane + interior 0-depth hole must fill cleanly without flat-corner bleed
+        H, W = 240, 320
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        inv_plane = 0.0040 - 0.000004 * yy + 0.000001 * xx
+        slanted = (1.0 / inv_plane).astype(np.float32)
+        rgb_s = np.full((H, W, 3), 120, dtype=np.uint8)
+        rgb_s[55:195, 95:165] = (180, 180, 180)
+        slanted[55:195, 95:165] -= 28.0
+        slanted[100:135, 110:150] = 0.0  # Specular interior dropout enclosed by foreground
+        mask_s, src_s, _ = extract_hybrid_mask(rgb_s, slanted.astype(np.uint16), 0.001, (80, 40, 180, 210), height_thresh_mm=8.0)
+        self.assertEqual(src_s, "depth_hybrid")
+        self.assertEqual(int(mask_s[43, 83]), 0)    # Flat upper-left corner on slanted plane excluded
+        self.assertEqual(int(mask_s[118, 130]), 255)  # Interior specular hole solidly filled by outline
 
         full_mask = np.zeros((240, 320), dtype=np.uint8)
         full_mask[60:200, 150:230] = 255

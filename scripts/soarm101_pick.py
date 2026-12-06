@@ -3970,7 +3970,10 @@ def run_pick_loop(
             cv2.line(display, (frame_cx - 20, frame_cy), (frame_cx + 20, frame_cy), (0, 0, 255), 1)
             cv2.line(display, (frame_cx, frame_cy - 20), (frame_cx, frame_cy + 20), (0, 0, 255), 1)
             cv2.circle(display, (frame_cx, frame_cy), 6, (0, 0, 255), -1)
-            cv2.putText(display, f"[{STATE}]", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 140, 255), 2)
+            if STATE == "SEARCHING":
+                cv2.putText(display, f"STATE: {STATE} | YOLO: {TARGET_DESC}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+            else:
+                cv2.putText(display, f"[{STATE}]", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 140, 255), 2)
 
             xyz_centre = cap.get_xyz(frame_cx, frame_cy)
             if xyz_centre is not None:
@@ -3986,7 +3989,7 @@ def run_pick_loop(
             cv2.putText(display, f"FPS: {_fps_smoothed[0]:.1f}", (w - 160, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2)
 
             if STATE == "SEARCHING":
-                cv2.putText(display, f"STATE: {STATE} | YOLO: {TARGET_DESC}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+                pass
 
             yolo_interval = 0.25 if _cached_only_backoff else 0.05
             if time.time() - last_yolo_t < yolo_interval:
@@ -4186,9 +4189,9 @@ def run_pick_loop(
                 win_cx = 0.5 * (x1 + x2)
                 win_cy = 0.5 * (y1 + y2)
                 well_framed = (
-                    x1 >= 15 and x2 <= (w - 15) and y1 >= 10 and y2 <= (h - 5)
-                    and abs(win_cx - (w / 2.0)) <= 155.0
-                    and abs(win_cy - (h / 2.0)) <= 130.0
+                    x1 >= 10 and x2 <= (w - 10) and y1 >= 8 and y2 <= h
+                    and abs(win_cx - (w / 2.0)) <= 165.0
+                    and abs(win_cy - (h / 2.0)) <= 135.0
                     and sel.winner.pixel_area >= 400
                 )
 

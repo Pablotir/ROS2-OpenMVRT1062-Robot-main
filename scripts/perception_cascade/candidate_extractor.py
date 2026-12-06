@@ -41,6 +41,46 @@ def resolve_repo_model_path(model_name_or_path: str) -> Optional[str]:
     return None
 
 
+def _suppress_composite_boxes(
+    boxes_with_scores: Sequence[Tuple[int, int, int, int, float]],
+) -> List[Tuple[int, int, int, int, float]]:
+    """Discard loose outer detections that wrap >=2 distinct non-overlapping sub-detections."""
+    if len(boxes_with_scores) <= 2:
+        return list(boxes_with_scores)
+    kept: List[Tuple[int, int, int, int, float]] = []
+    for i, (bx1, by1, bx2, by2, bconf) in enumerate(boxes_with_scores):
+        b_area = float(max(1, (bx2 - bx1) * (by2 - by1)))
+        children: List[Tuple[int, int, int, int, float]] = []
+        for j, (ax1, ay1, ax2, ay2, aconf) in enumerate(boxes_with_scores):
+            if i == j:
+                continue
+            a_area = float(max(1, (ax2 - ax1) * (ay2 - ay1)))
+            if a_area >= 0.85 * b_area:
+                continue
+            ix = max(0, min(bx2, ax2) - max(bx1, ax1))
+            iy = max(0, min(by2, ay2) - max(by1, ay1))
+            if float(ix * iy) / a_area >= 0.65:
+                children.append((ax1, ay1, ax2, ay2, aconf))
+        is_composite = False
+        if len(children) >= 2:
+            for p in range(len(children)):
+                for q in range(p + 1, len(children)):
+                    c1, c2 = children[p], children[q]
+                    ix = max(0, min(c1[2], c2[2]) - max(c1[0], c2[0]))
+                    iy = max(0, min(c1[3], c2[3]) - max(c1[1], c2[1]))
+                    inter = float(ix * iy)
+                    a1 = float(max(1, (c1[2] - c1[0]) * (c1[3] - c1[1])))
+                    a2 = float(max(1, (c2[2] - c2[0]) * (c2[3] - c2[1])))
+                    if (inter / max(1.0, a1 + a2 - inter)) < 0.15:
+                        is_composite = True
+                        break
+                if is_composite:
+                    break
+        if not is_composite:
+            kept.append((bx1, by1, bx2, by2, bconf))
+    return kept
+
+
 def merge_same_object_fragments(
     boxes_with_scores: Sequence[Tuple[int, int, int, int, float]],
     gap_px: int = 18,
@@ -49,9 +89,10 @@ def merge_same_object_fragments(
 
     Never bridges separate neighboring full-size instances sitting side-by-side.
     """
-    if len(boxes_with_scores) <= 1:
-        return list(boxes_with_scores)
-    merged = list(boxes_with_scores)
+    filtered = _suppress_composite_boxes(boxes_with_scores)
+    if len(filtered) <= 1:
+        return list(filtered)
+    merged = list(filtered)
     changed = True
     while changed:
         changed = False
@@ -93,7 +134,7 @@ def merge_same_object_fragments(
                     changed = True
             out.append((ax1, ay1, ax2, ay2, aconf))
         merged = out
-    return merged
+    return _suppress_composite_boxes(merged)
 
 
 def _depth_to_mm(depth_arr: np.ndarray, depth_scale: float) -> np.ndarray:
@@ -103,11 +144,12 @@ def _depth_to_mm(depth_arr: np.ndarray, depth_scale: float) -> np.ndarray:
 
 def _fit_local_support_depth(
     depth_mm_full: np.ndarray,
+    rgb_bgr: np.ndarray,
     bbox: Tuple[int, int, int, int],
     d_min_mm: float = 50.0,
     d_max_mm: float = 900.0,
-) -> Tuple[Optional[Tuple[float, float, float]], Optional[float]]:
-    """Fit local linear depth surface d(u, v) = a*u + b*v + c on border pixels around bbox."""
+) -> Tuple[Optional[Tuple[float, float, float]], Optional[float], Optional[np.ndarray]]:
+    """Fit exact perspective inverse-depth plane 1000/Z = a*u + b*v + c on perimeter ring."""
     H, W = depth_mm_full.shape[:2]
     x1, y1, x2, y2 = bbox
     bw, bh = max(1, x2 - x1), max(1, y2 - y1)
@@ -123,34 +165,41 @@ def _fit_local_support_depth(
 
     valid_ring = ring & (patch >= d_min_mm) & (patch <= d_max_mm)
     vs, us = np.where(valid_ring)
+    bg_lab_med: Optional[np.ndarray] = None
     if len(us) >= 24:
         ds = patch[vs, us]
-        # Background surface sits deeper than foreground clutter; keep upper 75% first
+        # Furthest 75% depths correspond to support surface rather than elevated neighbors
         d_cut = float(np.percentile(ds, 25))
         keep = ds >= d_cut
         if np.sum(keep) >= 18:
             us_k = (us[keep] + rx1).astype(np.float64)
             vs_k = (vs[keep] + ry1).astype(np.float64)
-            ds_k = ds[keep].astype(np.float64)
+            inv_k = 1000.0 / ds[keep].astype(np.float64)
             A = np.column_stack([us_k, vs_k, np.ones_like(us_k)])
-            coef, _, _, _ = np.linalg.lstsq(A, ds_k, rcond=None)
-            res = ds_k - A @ coef
-            mad = float(np.median(np.abs(res))) * 1.4826
-            inliers = np.abs(res) <= max(8.0, 2.5 * mad)
+            coef, _, _, _ = np.linalg.lstsq(A, inv_k, rcond=None)
+            pred_inv = np.clip(A @ coef, 0.5, 25.0)
+            res_mm = ds[keep].astype(np.float64) - (1000.0 / pred_inv)
+            mad = float(np.median(np.abs(res_mm))) * 1.4826
+            inliers = np.abs(res_mm) <= max(7.0, 2.2 * mad)
             if np.sum(inliers) >= 12:
-                coef, _, _, _ = np.linalg.lstsq(A[inliers], ds_k[inliers], rcond=None)
-                return (float(coef[0]), float(coef[1]), float(coef[2])), float(np.median(ds_k[inliers]))
-        return None, float(np.percentile(ds, 85))
+                coef, _, _, _ = np.linalg.lstsq(A[inliers], inv_k[inliers], rcond=None)
+                inl_vs = vs[keep][inliers] + ry1
+                inl_us = us[keep][inliers] + rx1
+                ring_bgr = rgb_bgr[inl_vs, inl_us]
+                if ring_bgr.shape[0] > 16:
+                    ring_lab = cv2.cvtColor(ring_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+                    bg_lab_med = np.median(ring_lab, axis=0)
+                return (float(coef[0]), float(coef[1]), float(coef[2])), float(np.median(ds[keep][inliers])), bg_lab_med
+        return None, float(np.percentile(ds, 85)), None
 
-    # Fallback: upper 85th depth inside bbox itself
     roi = depth_mm_full[y1:y2, x1:x2]
     v_roi = roi[(roi >= d_min_mm) & (roi <= d_max_mm)]
     if v_roi.size >= 20:
-        return None, float(np.percentile(v_roi, 85))
-    return None, None
+        return None, float(np.percentile(v_roi, 85)), None
+    return None, None, None
 
 
-def _keep_significant_components(mask_u8: np.ndarray, min_rel_area: float = 0.12) -> np.ndarray:
+def _keep_significant_components(mask_u8: np.ndarray, min_rel_area: float = 0.20) -> np.ndarray:
     num_cc, cc_map, stats, _ = cv2.connectedComponentsWithStats((mask_u8 > 0).astype(np.uint8), connectivity=8)
     if num_cc <= 1:
         return (mask_u8 > 0).astype(np.uint8) * 255
@@ -160,9 +209,27 @@ def _keep_significant_components(mask_u8: np.ndarray, min_rel_area: float = 0.12
         return np.zeros_like(mask_u8)
     keep = np.zeros_like(mask_u8)
     for idx in range(1, num_cc):
-        if int(stats[idx, cv2.CC_STAT_AREA]) >= max(16, int(min_rel_area * max_area)):
+        if int(stats[idx, cv2.CC_STAT_AREA]) >= max(32, int(min_rel_area * max_area)):
             keep[cc_map == idx] = 255
     return keep
+
+
+def _smooth_outline_fill(mask_u8: np.ndarray, eps_frac: float = 0.0045) -> np.ndarray:
+    """Fill enclosed interior holes and smooth jagged outer boundaries via external contours."""
+    if not np.any(mask_u8 > 0):
+        return np.zeros_like(mask_u8)
+    cnts, _ = cv2.findContours((mask_u8 > 0).astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    out = np.zeros_like(mask_u8)
+    smoothed = []
+    for cnt in cnts:
+        if cv2.contourArea(cnt) < 25.0:
+            continue
+        peri = cv2.arcLength(cnt, True)
+        approx = cv2.approxPolyDP(cnt, max(1.0, float(eps_frac) * peri), True)
+        smoothed.append(approx)
+    if smoothed:
+        cv2.drawContours(out, smoothed, -1, 255, cv2.FILLED)
+    return out
 
 
 def _grabcut_or_contrast_fallback(rgb_bgr: np.ndarray, bbox: Tuple[int, int, int, int]) -> Tuple[np.ndarray, str]:
@@ -185,7 +252,6 @@ def _grabcut_or_contrast_fallback(rgb_bgr: np.ndarray, bbox: Tuple[int, int, int
         try:
             gc_mask = np.full((ph, pw), cv2.GC_BGD, dtype=np.uint8)
             gc_mask[ly1:ly2, lx1:lx2] = cv2.GC_PR_FGD
-            # Slight inner core seeded as sure foreground
             mx = max(2, int(0.28 * bw))
             my = max(2, int(0.28 * bh))
             if (lx2 - lx1) > 2 * mx and (ly2 - ly1) > 2 * my:
@@ -194,7 +260,7 @@ def _grabcut_or_contrast_fallback(rgb_bgr: np.ndarray, bbox: Tuple[int, int, int
             fgd_model = np.zeros((1, 65), np.float64)
             cv2.grabCut(patch, gc_mask, None, bgd_model, fgd_model, 3, cv2.GC_INIT_WITH_MASK)
             fg_sub = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
-            fg_sub = _keep_significant_components(fg_sub[ly1:ly2, lx1:lx2])
+            fg_sub = _smooth_outline_fill(_keep_significant_components(fg_sub[ly1:ly2, lx1:lx2]))
             cov = float(np.sum(fg_sub > 0)) / bbox_area
             if 0.05 <= cov <= 0.94:
                 full = np.zeros((H, W), dtype=np.uint8)
@@ -203,7 +269,6 @@ def _grabcut_or_contrast_fallback(rgb_bgr: np.ndarray, bbox: Tuple[int, int, int
         except Exception:
             pass
 
-    # Last fallback: CIE-LAB color contrast distance from bbox border perimeter
     roi = rgb_bgr[y1:y2, x1:x2]
     lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB).astype(np.float32)
     border_pixels = np.concatenate([lab[0, :, :], lab[-1, :, :], lab[:, 0, :], lab[:, -1, :]], axis=0)
@@ -211,7 +276,7 @@ def _grabcut_or_contrast_fallback(rgb_bgr: np.ndarray, bbox: Tuple[int, int, int
     dist_u8 = np.clip(np.linalg.norm(lab - bg_med[None, None, :], axis=-1) * 2.5, 0, 255).astype(np.uint8)
     _, otsu = cv2.threshold(dist_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     otsu = cv2.morphologyEx(otsu, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-    otsu = _keep_significant_components(otsu)
+    otsu = _smooth_outline_fill(_keep_significant_components(otsu))
     cov = float(np.sum(otsu > 0)) / bbox_area
     full = np.zeros((H, W), dtype=np.uint8)
     if cov >= 0.04:
@@ -231,7 +296,7 @@ def extract_hybrid_mask(
     mask_backend: str = "hybrid",
     mobilesam_model: Any = None,
 ) -> Tuple[np.ndarray, str, float]:
-    """Zero-VRAM depth-primary foreground mask with GrabCut/contrast fallback (or MobileSAM)."""
+    """Zero-VRAM outline-guided depth + contour fill mask with GrabCut/contrast fallback."""
     H, W = rgb_bgr.shape[:2]
     x1 = max(0, min(W - 1, int(bbox[0])))
     y1 = max(0, min(H - 1, int(bbox[1])))
@@ -258,27 +323,58 @@ def extract_hybrid_mask(
         valid_frac = float(np.sum(valid_roi)) / bbox_area
 
         if valid_frac >= 0.15:
-            plane_coef, fallback_bg_d = _fit_local_support_depth(depth_mm_full, clamped)
-            if plane_coef is not None:
-                a, b, c = plane_coef
+            inv_coef, fallback_bg_d, bg_lab_med = _fit_local_support_depth(depth_mm_full, rgb_bgr, clamped)
+            if inv_coef is not None:
+                a, b, c = inv_coef
                 uu, vv = np.meshgrid(np.arange(x1, x2, dtype=np.float32), np.arange(y1, y2, dtype=np.float32))
-                surf_d = a * uu + b * vv + c
+                inv_pred = np.clip(a * uu + b * vv + c, 0.5, 25.0)
+                surf_d = 1000.0 / inv_pred
             elif fallback_bg_d is not None:
                 surf_d = np.full(roi_d.shape, float(fallback_bg_d), dtype=np.float32)
             else:
                 surf_d = None
 
             if surf_d is not None:
-                elev_mm = surf_d - roi_d
-                fg_bool = valid_roi & (elev_mm >= float(height_thresh_mm)) & (elev_mm <= 400.0)
-                fg_u8 = (fg_bool.astype(np.uint8) * 255)
-                fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-                fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-                fg_u8 = _keep_significant_components(fg_u8)
-                depth_cov = float(np.sum(fg_u8 > 0)) / bbox_area
-                if 0.06 <= depth_cov <= 0.92:
+                elev_raw = np.where(valid_roi, surf_d - roi_d, 0.0).astype(np.float32)
+                w_num = cv2.GaussianBlur(np.where(valid_roi, elev_raw, 0.0), (5, 5), 0)
+                w_den = cv2.GaussianBlur(valid_roi.astype(np.float32), (5, 5), 0)
+                elev_smooth = np.where(w_den > 1e-3, w_num / np.maximum(w_den, 1e-3), 0.0)
+
+                fg_depth = valid_roi & (elev_smooth >= float(height_thresh_mm)) & (elev_smooth <= 400.0)
+                # Strip isolated near-field wrist/chassis intrusion before building outer outline
+                if np.any(fg_depth):
+                    fg_vals = roi_d[fg_depth]
+                    if fg_vals.size >= 24:
+                        p25_fg = float(np.percentile(fg_vals, 25.0))
+                        p50_fg = float(np.percentile(fg_vals, 50.0))
+                        if p50_fg >= 185.0:
+                            fg_depth &= (roi_d >= max(70.0, p25_fg - 110.0))
+
+                # Fuse with visual boundary outlines (Canny + non-table LAB contrast), blocked on flat support plane
+                roi_bgr = rgb_bgr[y1:y2, x1:x2]
+                gray_blur = cv2.GaussianBlur(cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+                edges = cv2.Canny(gray_blur, 35, 105)
+                flat_bg = valid_roi & (elev_smooth < 4.5)
+                edges[flat_bg] = 0
+
+                visual_fg = edges > 0
+                if bg_lab_med is not None:
+                    lab_roi = cv2.cvtColor(cv2.GaussianBlur(roi_bgr, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
+                    d_lab = np.linalg.norm(lab_roi - bg_lab_med[None, None, :], axis=-1)
+                    visual_fg = visual_fg | ((d_lab >= 20.0) & (~flat_bg) & ((~valid_roi) | (elev_smooth >= 4.5)))
+
+                # Combine 3D elevated core with visual outline cues where connected to dominant body
+                combined_u8 = np.where(fg_depth | visual_fg, 255, 0).astype(np.uint8)
+                combined_u8 = cv2.morphologyEx(combined_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+                combined_u8 = _smooth_outline_fill(combined_u8)
+                combined_u8 = cv2.morphologyEx(combined_u8, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+                combined_u8 = _keep_significant_components(combined_u8, min_rel_area=0.22)
+                combined_u8 = _smooth_outline_fill(combined_u8)
+
+                depth_cov = float(np.sum(combined_u8 > 0)) / bbox_area
+                if 0.06 <= depth_cov <= 0.94:
                     full = np.zeros((H, W), dtype=np.uint8)
-                    full[y1:y2, x1:x2] = fg_u8
+                    full[y1:y2, x1:x2] = combined_u8
                     return full, "depth_hybrid", depth_cov
 
     fg_full, src = _grabcut_or_contrast_fallback(rgb_bgr, clamped)

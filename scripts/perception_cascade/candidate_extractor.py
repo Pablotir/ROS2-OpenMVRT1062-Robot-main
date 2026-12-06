@@ -366,19 +366,32 @@ def extract_candidates(
     any region whose top-scoring class belongs to a distractor (`cls_id != 0`) is discarded.
     """
     H, W = rgb_bgr.shape[:2]
-    prompt_classes = [target_spec.base_noun] + [d for d in target_spec.distractors if d != target_spec.base_noun]
+    target_prompts = [target_spec.base_noun]
+    raw_q_clean = target_spec.raw_query.strip()
+    if raw_q_clean and raw_q_clean.lower() != target_spec.base_noun.strip().lower():
+        target_prompts.append(raw_q_clean)
+    distractor_prompts = [d for d in target_spec.distractors if d.lower() not in {t.lower() for t in target_prompts}]
+    prompt_classes = target_prompts + distractor_prompts
 
     raw_items: List[Tuple[int, int, int, int, int, float]] = []
     if precomputed_detections is not None:
+        target_id_set = {0}
         for det in precomputed_detections:
             bx1, by1, bx2, by2 = map(int, det["bbox"])
             cid = int(det.get("class_id", 0))
             conf = float(det.get("confidence", 0.5))
             raw_items.append((max(0, bx1), max(0, by1), min(W, bx2), min(H, by2), cid, conf))
     else:
+        target_id_set = set(range(len(target_prompts)))
         if hasattr(detector_model, "set_classes"):
-            detector_model.set_classes(prompt_classes)
-        target_ids = [0]
+            cached_cls = getattr(detector_model, "_cascade_prompt_classes", None)
+            if cached_cls != list(prompt_classes):
+                detector_model.set_classes(prompt_classes)
+                try:
+                    setattr(detector_model, "_cascade_prompt_classes", list(prompt_classes))
+                except Exception:
+                    pass
+        target_ids = sorted(target_id_set)
         if detect_fn is not None:
             results = detect_fn(
                 detector_model, rgb_bgr, conf=conf_thresh, iou=iou_thresh,
@@ -394,12 +407,12 @@ def extract_candidates(
                 raw_items.append((max(0, bx1), max(0, by1), min(W, bx2), min(H, by2), cid, conf))
 
     n_raw = len(raw_items)
-    # Discard distractors via class competition: retain detections whose winning class is base_noun (0).
-    base_raw = [(x1, y1, x2, y2, conf) for (x1, y1, x2, y2, cid, conf) in raw_items if cid == 0 and (x2 - x1) >= 8 and (y2 - y1) >= 8]
+    # Discard distractors via class competition: retain detections whose winning class is in target_id_set.
+    base_raw = [(x1, y1, x2, y2, conf) for (x1, y1, x2, y2, cid, conf) in raw_items if cid in target_id_set and (x2 - x1) >= 8 and (y2 - y1) >= 8]
     merged_base = merge_same_object_fragments(base_raw, gap_px=18)
 
     candidates: List[Candidate] = []
-    for idx, (x1, y1, x2, y2, conf) in enumerate(merged_base):
+    for x1, y1, x2, y2, conf in merged_base:
         mask, m_src, d_cov = extract_hybrid_mask(
             rgb_bgr=rgb_bgr,
             depth_raw=depth_raw,
@@ -409,6 +422,10 @@ def extract_candidates(
             mask_backend=mask_backend,
             mobilesam_model=mobilesam_model,
         )
+        px_area = int(np.sum(mask > 0))
+        # Ultra-low confidence tail (< 0.08) must be backed by real 3D elevation above table
+        if precomputed_detections is None and conf < 0.08 and (m_src != "depth_hybrid" or px_area < 1200):
+            continue
         c_cam, c_base, ext_mm = _compute_3d_stats(
             mask=mask,
             bbox=(x1, y1, x2, y2),
@@ -420,7 +437,7 @@ def extract_candidates(
             fk_fn=fk_fn,
         )
         candidates.append(Candidate(
-            candidate_id=idx,
+            candidate_id=len(candidates),
             bbox=(x1, y1, x2, y2),
             raw_class=target_spec.base_noun,
             class_id=0,
@@ -431,7 +448,7 @@ def extract_candidates(
             centroid_cam_mm=c_cam,
             centroid_base_mm=c_base,
             extent_mm=ext_mm,
-            pixel_area=int(np.sum(mask > 0)),
+            pixel_area=px_area,
         ))
 
     return candidates, {"N_raw": n_raw, "N_base": len(candidates)}

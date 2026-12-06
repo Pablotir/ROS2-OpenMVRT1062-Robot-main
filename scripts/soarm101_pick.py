@@ -3796,11 +3796,20 @@ def run_pick_loop(
 
     if pipeline_mode == "cascade":
         if "world" in chosen_path.lower() or hasattr(model, "set_classes"):
-            cascade_classes = [target_spec.base_noun] + [d for d in target_spec.distractors if d != target_spec.base_noun]
+            target_prompts = [target_spec.base_noun]
+            raw_q_clean = target_spec.raw_query.strip()
+            if raw_q_clean and raw_q_clean.lower() != target_spec.base_noun.strip().lower():
+                target_prompts.append(raw_q_clean)
+            distractor_prompts = [d for d in target_spec.distractors if d.lower() not in {t.lower() for t in target_prompts}]
+            cascade_classes = target_prompts + distractor_prompts
             model.set_classes(cascade_classes)
-            TARGET_CLASS_IDS = [0]
+            try:
+                setattr(model, "_cascade_prompt_classes", list(cascade_classes))
+            except Exception:
+                pass
+            TARGET_CLASS_IDS = list(range(len(target_prompts)))
             YOLO_CLASS_ID = 0
-            print(f"   🌍 Cascade YOLO-World classes={cascade_classes} (keeping class 0='{target_spec.base_noun}')")
+            print(f"   🌍 Cascade YOLO-World classes={cascade_classes} (keeping target ids {TARGET_CLASS_IDS})")
         else:
             TARGET_CLASS_IDS = [YOLO_CLASS_ID]
             print(f"   🎯 Standard YOLO targeting class {YOLO_CLASS_ID} ('{target_spec.base_noun}')")
@@ -3919,7 +3928,7 @@ def run_pick_loop(
     STATE = "SEARCHING"
     sweep_dir = 1.0
     sweep_pan = START_POS["shoulder_pan.pos"]
-    rejection_cache = RejectionCache3D(radius_mm=35.0, vacate_s=4.0, max_ttl_s=8.0)
+    rejection_cache = RejectionCache3D(radius_mm=35.0, vacate_s=4.0, max_ttl_s=20.0)
     research_log = ResearchTrialLogger(enabled=True)
     trial_recorder = TrialRecorder(enabled=bool(record_trial and pipeline_mode == "cascade")) if _CASCADE_AVAILABLE else None
     _arm_is_stowed = [False]
@@ -4006,7 +4015,7 @@ def run_pick_loop(
                     intrinsics=intr_dict,
                     detector_model=model,
                     target_spec=target_spec,
-                    conf_thresh=0.08,
+                    conf_thresh=0.05,
                     iou_thresh=0.55,
                     mask_backend=mask_backend,
                     mobilesam_model=mobilesam_model,
@@ -4177,9 +4186,9 @@ def run_pick_loop(
                 win_cx = 0.5 * (x1 + x2)
                 win_cy = 0.5 * (y1 + y2)
                 well_framed = (
-                    x1 >= 30 and x2 <= (w - 30) and y1 >= 25 and y2 <= (h - 25)
-                    and abs(win_cx - (w / 2.0)) <= 140.0
-                    and abs(win_cy - (h / 2.0)) <= 120.0
+                    x1 >= 15 and x2 <= (w - 15) and y1 >= 10 and y2 <= (h - 5)
+                    and abs(win_cx - (w / 2.0)) <= 155.0
+                    and abs(win_cy - (h / 2.0)) <= 130.0
                     and sel.winner.pixel_area >= 400
                 )
 
@@ -4200,7 +4209,7 @@ def run_pick_loop(
                         extent_mm=sel.winner.extent_mm,
                     )
                     aligned, final_pixel = align_arm(
-                        robot, cap, model, tracker, target_class_ids=[0],
+                        robot, cap, model, tracker, target_class_ids=TARGET_CLASS_IDS,
                         overlay_mask=winner_mask, overlay_label=win_ov_lbl,
                         conf_thresh=align_conf_cas,
                     )
@@ -4222,8 +4231,8 @@ def run_pick_loop(
                         c_snap, _, _ = cap.read(wait_new=True, timeout=0.04)
                         if c_snap is not None:
                             color_aligned = c_snap
-                            res_snap = detect_with_rotation(model, color_aligned, conf=align_conf_cas, iou=0.45, target_class_ids=[0])
-                            found_snap, _, _, src_snap = tracker.detect(color_aligned, res_snap, [0], cap=cap, robot=robot)
+                            res_snap = detect_with_rotation(model, color_aligned, conf=align_conf_cas, iou=0.45, target_class_ids=TARGET_CLASS_IDS)
+                            found_snap, _, _, src_snap = tracker.detect(color_aligned, res_snap, TARGET_CLASS_IDS, cap=cap, robot=robot)
                             if found_snap and src_snap == "yolo" and tracker.last_box is not None:
                                 best_box = tracker.last_box
                         time.sleep(0.02)

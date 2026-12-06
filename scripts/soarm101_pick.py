@@ -1257,10 +1257,11 @@ class RejectionCache3D:
     Clears automatically after vacate_s seconds once the object moves away.
     """
 
-    def __init__(self, radius_mm: float = 180.0, vacate_s: float = 4.0):
+    def __init__(self, radius_mm: float = 70.0, vacate_s: float = 4.0, max_ttl_s: float = 8.0):
         self.radius_mm = radius_mm
         self.vacate_s = vacate_s
-        # [x, y, z, last_seen_t, reason, bbox]
+        self.max_ttl_s = max_ttl_s
+        # [x, y, z, last_seen_t, reason, bbox, created_t]
         self._entries: List[List[Any]] = []
 
     def add(self, xyz_base: Optional[Tuple[float, float, float]], reason: str = "rejected",
@@ -1282,7 +1283,7 @@ class RejectionCache3D:
                     e[5] = tuple(bbox)
                 return
         px = (xyz_base[0], xyz_base[1], xyz_base[2]) if xyz_base is not None else (None, None, None)
-        self._entries.append([px[0], px[1], px[2], now, reason, tuple(bbox) if bbox is not None else None])
+        self._entries.append([px[0], px[1], px[2], now, reason, tuple(bbox) if bbox is not None else None, now])
         if xyz_base is not None:
             print(f"   🚫 Cached 3D rejection at ({xyz_base[0]:+.0f}, {xyz_base[1]:+.0f}, {xyz_base[2]:+.0f}) mm [{reason}]")
         else:
@@ -1309,15 +1310,18 @@ class RejectionCache3D:
         if delta_s > 0.0:
             for e in self._entries:
                 e[3] += delta_s
+                if len(e) > 6:
+                    e[6] += delta_s
 
     def prune_vacated(self):
-        """Remove entries that have not been seen for >= vacate_s."""
+        """Remove entries that have not been seen for >= vacate_s or exceeded max_ttl_s."""
         if not self._entries:
             return
         now = time.time()
         kept = []
         for e in self._entries:
-            if (now - e[3]) <= self.vacate_s:
+            created_t = e[6] if len(e) > 6 else e[3]
+            if (now - e[3]) <= self.vacate_s and (now - created_t) <= self.max_ttl_s:
                 kept.append(e)
             else:
                 if e[0] is not None:
@@ -3352,13 +3356,19 @@ def _draw_candidate_overlays(
         is_cached = c.candidate_id in cached_set
         is_winner = (winner_id is not None and c.candidate_id == winner_id)
         col_bgr = (0, 128, 255) if is_cached else ((0, 255, 80) if is_winner else _CASCADE_PALETTE[c.candidate_id % len(_CASCADE_PALETTE)])
-        if c.mask is not None and c.mask.shape[:2] == (h, w) and np.any(c.mask > 0):
-            m_bool = c.mask > 0
-            overlay = np.full_like(vis, col_bgr, dtype=np.uint8)
-            blended = cv2.addWeighted(vis, 0.65, overlay, 0.35, 0.0)
-            vis[m_bool] = blended[m_bool]
-            cnts, _ = cv2.findContours(c.mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            cv2.drawContours(vis, cnts, -1, col_bgr, 3 if is_winner else 2)
+        if c.mask is not None and c.mask.shape[:2] == (h, w):
+            rx1, ry1 = max(0, bx1), max(0, by1)
+            rx2, ry2 = min(w, bx2), min(h, by2)
+            if rx2 > rx1 and ry2 > ry1:
+                m_roi = c.mask[ry1:ry2, rx1:rx2]
+                m_bool = m_roi > 0
+                if np.any(m_bool):
+                    vis_roi = vis[ry1:ry2, rx1:rx2]
+                    overlay = np.full_like(vis_roi, col_bgr, dtype=np.uint8)
+                    blended = cv2.addWeighted(vis_roi, 0.65, overlay, 0.35, 0.0)
+                    vis_roi[m_bool] = blended[m_bool]
+                    cnts, _ = cv2.findContours(m_roi, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    cv2.drawContours(vis_roi, cnts, -1, col_bgr, 3 if is_winner else 2)
         cv2.rectangle(vis, (bx1, by1), (bx2, by2), col_bgr, 3 if is_winner else 2)
         if is_cached:
             lbl = f"#{c.candidate_id} CACHED"
@@ -3794,10 +3804,12 @@ def run_pick_loop(
     time.sleep(1.0)
 
     last_yolo_t = 0.0
+    _last_mask_log_t = 0.0
+    _cached_only_backoff = False
     STATE = "SEARCHING"
     sweep_dir = 1.0
     sweep_pan = START_POS["shoulder_pan.pos"]
-    rejection_cache = RejectionCache3D(radius_mm=180.0, vacate_s=4.0)
+    rejection_cache = RejectionCache3D(radius_mm=70.0, vacate_s=4.0, max_ttl_s=8.0)
     research_log = ResearchTrialLogger(enabled=True)
     trial_recorder = TrialRecorder(enabled=bool(record_trial and pipeline_mode == "cascade")) if _CASCADE_AVAILABLE else None
     _arm_is_stowed = [False]
@@ -3857,7 +3869,8 @@ def run_pick_loop(
             if STATE == "SEARCHING":
                 cv2.putText(display, f"STATE: {STATE} | YOLO: {TARGET_DESC}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
 
-            if time.time() - last_yolo_t < 0.033:
+            yolo_interval = 0.14 if _cached_only_backoff else 0.033
+            if time.time() - last_yolo_t < yolo_interval:
                 _show_frame("Picker Vision", _make_vis(display, depth_colormap))
                 if not HEADLESS:
                     cv2.waitKey(1)
@@ -3884,7 +3897,7 @@ def run_pick_loop(
                     intrinsics=intr_dict,
                     detector_model=model,
                     target_spec=target_spec,
-                    conf_thresh=0.12,
+                    conf_thresh=0.08,
                     iou_thresh=0.55,
                     mask_backend=mask_backend,
                     mobilesam_model=mobilesam_model,
@@ -3907,8 +3920,11 @@ def run_pick_loop(
                         active_cands.append(c)
 
                 display = _draw_candidate_overlays(display, all_cands, cached_ids=cached_ids)
+                _cached_only_backoff = bool(all_cands) and (not active_cands)
 
-                if all_cands:
+                now_log_t = time.time()
+                if all_cands and (active_cands or (now_log_t - _last_mask_log_t) >= 2.5):
+                    _last_mask_log_t = now_log_t
                     for c in all_cands:
                         dv_pct = 0.0
                         if c.mask is not None and depth_raw is not None and depth_raw.shape[:2] == c.mask.shape[:2]:

@@ -55,13 +55,13 @@ def filter_foreground_depth_mask(
 
     vals = z_mm[valid]
     p10 = float(np.percentile(vals, 10.0))
-    p20 = float(np.percentile(vals, 20.0))
     p25 = float(np.percentile(vals, 25.0))
     p50 = float(np.percentile(vals, 50.0))
     p90 = float(np.percentile(vals, 90.0))
-    max_fg_mm = max(p20, float(min_range_mm)) + float(thickness_band_mm)
+    max_fg_mm = max(p25, float(min_range_mm)) + float(thickness_band_mm)
+    min_fg_mm = max(float(min_range_mm), p25 - 110.0) if p50 >= 185.0 else 1.0
 
-    bg_outlier = valid & (z_mm > max_fg_mm)
+    bg_outlier = valid & ((z_mm > max_fg_mm) | (z_mm < min_fg_mm))
     stripped_px = int(np.sum(bg_outlier))
     cleaned_bool = fg_bool & (~bg_outlier)
     if not np.any(cleaned_bool):
@@ -72,7 +72,7 @@ def filter_foreground_depth_mask(
     diag["p25_mm"] = round(p25, 1)
     diag["p50_mm"] = round(p50, 1)
     diag["p90_mm"] = round(p90, 1)
-    diag["front_anchor_mm"] = round(p20, 1)
+    diag["front_anchor_mm"] = round(p25, 1)
     diag["max_fg_mm"] = round(max_fg_mm, 1)
     diag["stripped_bg_px"] = stripped_px
     diag["near_field_warn"] = bool(valid_px_pct < float(min_valid_pct) or p25 < float(near_field_mm))

@@ -3510,17 +3510,27 @@ def align_arm(robot, cap: RealSenseStream, model, tracker: ObjectTracker,
                         found, center, src = f_roi, c_roi, s_roi
 
         display = color.copy()
-        if overlay_mask is not None and overlay_mask.shape[:2] == (h, w) and np.any(overlay_mask > 0):
+        if overlay_mask is not None and overlay_mask.shape[:2] == (h, w):
             draw_m = overlay_mask
-            if tracker.last_box is not None and np.any(overlay_mask > 0):
-                ys_m, xs_m = np.where(overlay_mask > 0)
-                m_cx, m_cy = int(np.mean(xs_m)), int(np.mean(ys_m))
-                t_cx = int((tracker.last_box[0] + tracker.last_box[2]) / 2)
-                t_cy = int((tracker.last_box[1] + tracker.last_box[3]) / 2)
-                dx, dy = t_cx - m_cx, t_cy - m_cy
-                if abs(dx) > 2 or abs(dy) > 2:
-                    M_shift = np.float32([[1, 0, dx], [0, 1, dy]])
-                    draw_m = cv2.warpAffine(overlay_mask, M_shift, (w, h), flags=cv2.INTER_NEAREST)
+            if found and src == "yolo" and tracker.last_box is not None and _CASCADE_AVAILABLE:
+                # Re-segment live inside tracker.last_box so the overlay mask stays locked onto
+                # the actual object pixels as the wrist moves (never lags as a static bitmap).
+                d_live_al, ds_live_al = cap.get_raw_depth()
+                lbx1, lby1, lbx2, lby2 = tracker.last_box
+                lbx1, lby1 = max(0, lbx1), max(0, lby1)
+                lbx2, lby2 = min(w, lbx2), min(h, lby2)
+                if (lbx2 - lbx1) >= 12 and (lby2 - lby1) >= 12:
+                    live_m, _, _ = extract_hybrid_mask(
+                        rgb_bgr=color,
+                        depth_raw=d_live_al,
+                        depth_scale=ds_live_al,
+                        bbox=(lbx1, lby1, lbx2, lby2),
+                        height_thresh_mm=8.0,
+                        mask_backend="hybrid",
+                    )
+                    if np.any(live_m > 0):
+                        draw_m = live_m
+                        overlay_mask = live_m
             nz_y, nz_x = np.where(draw_m > 0)
             if len(nz_y) > 0:
                 my1, my2 = int(np.min(nz_y)), int(np.max(nz_y)) + 1
@@ -4164,62 +4174,80 @@ def run_pick_loop(
                 win_lo = tier3_scores_map.get(sel.winner.candidate_id)
                 win_ov_lbl = f"ALIGNING #{sel.winner.candidate_id} {sel.winner.raw_class}" + (f" lo={win_lo:+.2f}" if win_lo is not None else "")
                 align_conf_cas = min(0.08, max(0.05, float(sel.winner.confidence) * 0.70))
-                print(f"\n🎯 [STEP: Stage 1 — Visual Servoing Alignment] Locking winner cand#{sel.winner.candidate_id} box={winner_box}...")
-                tracker = ObjectTracker()
-                tracker.lock_on(
-                    color, x1, y1, x2, y2,
-                    centroid_base_mm=sel.winner.centroid_base_mm,
-                    extent_mm=sel.winner.extent_mm,
+                win_cx = 0.5 * (x1 + x2)
+                win_cy = 0.5 * (y1 + y2)
+                well_framed = (
+                    x1 >= 30 and x2 <= (w - 30) and y1 >= 25 and y2 <= (h - 25)
+                    and abs(win_cx - (w / 2.0)) <= 140.0
+                    and abs(win_cy - (h / 2.0)) <= 120.0
+                    and sel.winner.pixel_area >= 400
                 )
-                aligned, final_pixel = align_arm(
-                    robot, cap, model, tracker, target_class_ids=[0],
-                    overlay_mask=winner_mask, overlay_label=win_ov_lbl,
-                    conf_thresh=align_conf_cas,
-                )
-                if not aligned or final_pixel is None:
-                    print("❌ [STEP: Stage 1 Failed] Alignment failed — restarting search")
-                    research_log.log_trial({
-                        "target_desc": TARGET_DESC, "bbox": [x1, y1, x2, y2], "outcome": "ALIGN_FAILED",
-                        "vlm": vlm_meta,
-                    }, crop_bgr=crop)
-                    smooth_move(robot, START_POS, step_size=2.0, step_delay=0.03)
-                    STATE = "SEARCHING"
-                    continue
 
-                STATE = "GRABBING"
-                time.sleep(0.15)
-                color_aligned = None
-                best_box = tracker.last_box if tracker.last_box is not None else winner_box
-                for _ in range(3):
-                    c_snap, _, _ = cap.read()
-                    if c_snap is not None:
-                        color_aligned = c_snap
-                        res_snap = detect_with_rotation(model, color_aligned, conf=align_conf_cas, iou=0.45, target_class_ids=[0])
-                        found_snap, _, _, _ = tracker.detect(color_aligned, res_snap, [0], cap=cap, robot=robot)
-                        if found_snap and tracker.last_box is not None:
-                            best_box = tracker.last_box
-                    time.sleep(0.02)
+                if well_framed:
+                    print(f"\n🎯 [STEP: Stage 1 — Direct Lock] Winner cand#{sel.winner.candidate_id} already inside D405 FOV (box={winner_box}) — locking exact Cascade mask without arm slew.")
+                    STATE = "GRABBING"
+                    color_aligned = color.copy()
+                    depth_al, d_scale_al = depth_raw, d_scale
+                    x1_a, y1_a, x2_a, y2_a = winner_box
+                    seg_mask = winner_mask
+                    aligned_m_src = sel.winner.mask_source
+                else:
+                    print(f"\n🎯 [STEP: Stage 1 — Visual Servoing Alignment] Locking winner cand#{sel.winner.candidate_id} box={winner_box}...")
+                    tracker = ObjectTracker(ema_alpha=0.85)
+                    tracker.lock_on(
+                        color, x1, y1, x2, y2,
+                        centroid_base_mm=sel.winner.centroid_base_mm,
+                        extent_mm=sel.winner.extent_mm,
+                    )
+                    aligned, final_pixel = align_arm(
+                        robot, cap, model, tracker, target_class_ids=[0],
+                        overlay_mask=winner_mask, overlay_label=win_ov_lbl,
+                        conf_thresh=align_conf_cas,
+                    )
+                    if not aligned or final_pixel is None:
+                        print("❌ [STEP: Stage 1 Failed] Alignment failed — restarting search")
+                        research_log.log_trial({
+                            "target_desc": TARGET_DESC, "bbox": [x1, y1, x2, y2], "outcome": "ALIGN_FAILED",
+                            "vlm": vlm_meta,
+                        }, crop_bgr=crop)
+                        smooth_move(robot, START_POS, step_size=2.0, step_delay=0.03)
+                        STATE = "SEARCHING"
+                        continue
 
-                if color_aligned is None:
-                    color_aligned, _, _ = cap.read()
-                depth_al, d_scale_al = cap.get_raw_depth()
-                h_a, w_a = color_aligned.shape[:2]
-                x1_a, y1_a = max(0, best_box[0]), max(0, best_box[1])
-                x2_a, y2_a = min(w_a, best_box[2]), min(h_a, best_box[3])
-                aligned_m, aligned_m_src, _ = extract_hybrid_mask(
-                    rgb_bgr=color_aligned,
-                    depth_raw=depth_al,
-                    depth_scale=d_scale_al,
-                    bbox=(x1_a, y1_a, x2_a, y2_a),
-                    height_thresh_mm=8.0,
-                    mask_backend=mask_backend,
-                    mobilesam_model=mobilesam_model,
-                )
-                seg_mask, locked_clean = build_target_mask(
-                    Candidate(candidate_id=sel.winner.candidate_id, bbox=(x1_a, y1_a, x2_a, y2_a), raw_class=target_spec.base_noun, class_id=0, confidence=sel.winner.confidence, mask=aligned_m, mask_source=aligned_m_src),
-                    color_aligned.shape[:2],
-                )
-                x1_a, y1_a, x2_a, y2_a = locked_clean
+                    STATE = "GRABBING"
+                    time.sleep(0.15)
+                    color_aligned = None
+                    best_box = tracker.last_box if tracker.last_box is not None else winner_box
+                    for _ in range(3):
+                        c_snap, _, _ = cap.read(wait_new=True, timeout=0.04)
+                        if c_snap is not None:
+                            color_aligned = c_snap
+                            res_snap = detect_with_rotation(model, color_aligned, conf=align_conf_cas, iou=0.45, target_class_ids=[0])
+                            found_snap, _, _, src_snap = tracker.detect(color_aligned, res_snap, [0], cap=cap, robot=robot)
+                            if found_snap and src_snap == "yolo" and tracker.last_box is not None:
+                                best_box = tracker.last_box
+                        time.sleep(0.02)
+
+                    if color_aligned is None:
+                        color_aligned, _, _ = cap.read()
+                    depth_al, d_scale_al = cap.get_raw_depth()
+                    h_a, w_a = color_aligned.shape[:2]
+                    x1_a, y1_a = max(0, best_box[0]), max(0, best_box[1])
+                    x2_a, y2_a = min(w_a, best_box[2]), min(h_a, best_box[3])
+                    aligned_m, aligned_m_src, _ = extract_hybrid_mask(
+                        rgb_bgr=color_aligned,
+                        depth_raw=depth_al,
+                        depth_scale=d_scale_al,
+                        bbox=(x1_a, y1_a, x2_a, y2_a),
+                        height_thresh_mm=8.0,
+                        mask_backend=mask_backend,
+                        mobilesam_model=mobilesam_model,
+                    )
+                    seg_mask, locked_clean = build_target_mask(
+                        Candidate(candidate_id=sel.winner.candidate_id, bbox=(x1_a, y1_a, x2_a, y2_a), raw_class=target_spec.base_noun, class_id=0, confidence=sel.winner.confidence, mask=aligned_m, mask_source=aligned_m_src),
+                        color_aligned.shape[:2],
+                    )
+                    x1_a, y1_a, x2_a, y2_a = locked_clean
                 seg_mask, fg_diag = filter_foreground_depth_mask(seg_mask, depth_al, d_scale_al)
                 print(
                     f"   📏 [MaskDepth] valid={fg_diag['valid_px_pct']:.1f}% "

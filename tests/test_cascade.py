@@ -190,12 +190,14 @@ class TestHybridMaskingAndFragments(unittest.TestCase):
         mask = np.zeros((H, W), dtype=np.uint8)
         mask[20:100, 40:120] = 255
         depth = np.full((H, W), 520, dtype=np.uint16)  # Background bleed at 520 mm
-        depth[30:90, 50:110] = 170                     # True foreground object at 170 mm
+        depth[30:90, 50:110] = 265                     # True foreground object at 265 mm
+        depth[30:36, 50:70] = 78                       # Near-field self-occlusion / outlier at 78 mm
         depth[40:50, 60:70] = 0                        # Specular/invalid depth patch inside object
 
         cleaned, diag = filter_foreground_depth_mask(mask, depth, depth_scale=0.001)
         self.assertGreater(diag["stripped_bg_px"], 1000)
         self.assertEqual(int(cleaned[22, 42]), 0)      # Far-background bleed stripped
+        self.assertEqual(int(cleaned[32, 55]), 0)      # Near-field outlier (< p25 - 110) stripped
         self.assertEqual(int(cleaned[60, 80]), 255)    # Foreground kept
         self.assertEqual(int(cleaned[45, 65]), 255)    # Invalid/specular interior kept
         self.assertFalse(diag["near_field_warn"])

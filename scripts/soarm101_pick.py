@@ -3814,7 +3814,7 @@ def run_pick_loop(
                     intrinsics=intr_dict,
                     detector_model=model,
                     target_spec=target_spec,
-                    conf_thresh=max(YOLO_CONF, 0.20),
+                    conf_thresh=0.12,
                     iou_thresh=0.55,
                     mask_backend=mask_backend,
                     mobilesam_model=mobilesam_model,
@@ -3827,16 +3827,32 @@ def run_pick_loop(
                 )
                 extract_ms = (time.perf_counter() - t_ext0) * 1000.0
 
+                _PALETTE = [(0, 220, 0), (255, 180, 0), (0, 220, 255), (255, 80, 220), (80, 180, 255)]
                 active_cands = []
                 for c in all_cands:
-                    if rejection_cache.mark_seen_or_check(c.centroid_base_mm, bbox=c.bbox):
-                        bx1, by1, bx2, by2 = c.bbox
-                        cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 128, 255), 2)
-                        cv2.putText(display, "REJECTED (CACHED)", (bx1, max(15, by1 - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 128, 255), 2)
+                    bx1, by1, bx2, by2 = c.bbox
+                    is_cached = rejection_cache.mark_seen_or_check(c.centroid_base_mm, bbox=c.bbox)
+                    col_bgr = (0, 128, 255) if is_cached else _PALETTE[c.candidate_id % len(_PALETTE)]
+                    if c.mask is not None and c.mask.shape[:2] == (h, w) and np.any(c.mask > 0):
+                        m_bool = c.mask > 0
+                        overlay = np.full_like(display, col_bgr, dtype=np.uint8)
+                        display[m_bool] = cv2.addWeighted(display, 0.65, overlay, 0.35, 0.0)[m_bool]
+                        cnts, _ = cv2.findContours(c.mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                        cv2.drawContours(display, cnts, -1, col_bgr, 2)
+                    cv2.rectangle(display, (bx1, by1), (bx2, by2), col_bgr, 2)
+                    if is_cached:
+                        cv2.putText(display, f"#{c.candidate_id} CACHED", (bx1, max(15, by1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, col_bgr, 2)
                     else:
                         active_cands.append(c)
-                        bx1, by1, bx2, by2 = c.bbox
-                        cv2.rectangle(display, (bx1, by1), (bx2, by2), (0, 255, 0), 2)
+                        cv2.putText(
+                            display,
+                            f"#{c.candidate_id} {c.raw_class} {c.confidence:.2f} [{c.mask_source}]",
+                            (bx1, max(15, by1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, col_bgr, 2,
+                        )
+
+                if all_cands:
+                    for c in all_cands:
+                        print(f"   🎭 [Mask] #{c.candidate_id} {c.raw_class} conf={c.confidence:.2f} src={c.mask_source} cov={c.depth_coverage:.2f} area={c.pixel_area}px box={c.bbox}")
 
                 rejection_cache.prune_vacated()
 

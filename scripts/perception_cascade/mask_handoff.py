@@ -11,7 +11,7 @@ def filter_foreground_depth_mask(
     depth_raw: Optional[np.ndarray],
     depth_scale: float,
     min_range_mm: float = 70.0,
-    thickness_band_mm: float = 120.0,
+    thickness_band_mm: float = 85.0,
     min_valid_pct: float = 10.0,
     near_field_mm: float = 75.0,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:

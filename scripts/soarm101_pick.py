@@ -4190,8 +4190,8 @@ def run_pick_loop(
                 win_cy = 0.5 * (y1 + y2)
                 well_framed = (
                     x1 >= 10 and x2 <= (w - 10) and y1 >= 8 and y2 <= h
-                    and abs(win_cx - (w / 2.0)) <= 165.0
-                    and abs(win_cy - (h / 2.0)) <= 135.0
+                    and abs(win_cx - (w / 2.0)) <= (0.32 * float(w))
+                    and abs(win_cy - (h / 2.0)) <= (0.35 * float(h))
                     and sel.winner.pixel_area >= 400
                 )
 

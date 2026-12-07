@@ -350,29 +350,36 @@ def extract_hybrid_mask(
                         if p50_fg >= 185.0:
                             fg_depth &= (roi_d >= max(70.0, p25_fg - 110.0))
 
-                # Fuse with visual boundary outlines (Canny + non-table LAB contrast), blocked on flat support plane
-                roi_bgr = rgb_bgr[y1:y2, x1:x2]
-                gray_blur = cv2.GaussianBlur(cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY), (5, 5), 0)
-                edges = cv2.Canny(gray_blur, 35, 105)
-                flat_bg = valid_roi & (elev_smooth < 4.5)
-                edges[flat_bg] = 0
+                fg_core_u8 = np.where(fg_depth, 255, 0).astype(np.uint8)
+                fg_core_u8 = cv2.morphologyEx(fg_core_u8, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+                fg_core_u8 = _keep_significant_components(fg_core_u8, min_rel_area=0.20)
 
-                visual_fg = edges > 0
-                if bg_lab_med is not None:
-                    lab_roi = cv2.cvtColor(cv2.GaussianBlur(roi_bgr, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
-                    d_lab = np.linalg.norm(lab_roi - bg_lab_med[None, None, :], axis=-1)
-                    visual_fg = visual_fg | ((d_lab >= 20.0) & (~flat_bg) & ((~valid_roi) | (elev_smooth >= 4.5)))
+                if np.any(fg_core_u8 > 0):
+                    # Seal clear/specular gaps ONLY within a tight envelope of the 3D core using crisp outlines,
+                    # blocking both flat table depth (< 5 mm) and darker table shadows.
+                    roi_bgr = rgb_bgr[y1:y2, x1:x2]
+                    gray_blur = cv2.GaussianBlur(cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+                    edges = cv2.Canny(gray_blur, 45, 130)
+                    flat_bg = valid_roi & (elev_smooth < 5.0)
+                    near_band = cv2.dilate(fg_core_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))) > 0
+                    non_shadow = np.ones(roi_d.shape, dtype=bool)
+                    if bg_lab_med is not None:
+                        l_ch = cv2.GaussianBlur(cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB)[:, :, 0], (5, 5), 0).astype(np.float32)
+                        non_shadow = l_ch >= (float(bg_lab_med[0]) - 12.0)
 
-                # Combine 3D elevated core with visual outline cues where connected to dominant body
-                combined_u8 = np.where(fg_depth | visual_fg, 255, 0).astype(np.uint8)
-                combined_u8 = cv2.morphologyEx(combined_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-                combined_u8 = _smooth_outline_fill(combined_u8)
-                combined_u8 = cv2.morphologyEx(combined_u8, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-                combined_u8 = _keep_significant_components(combined_u8, min_rel_area=0.22)
-                combined_u8 = _smooth_outline_fill(combined_u8)
+                    outline_seal = (edges > 0) & near_band & (~flat_bg) & non_shadow
+                    combined_u8 = np.where((fg_core_u8 > 0) | outline_seal, 255, 0).astype(np.uint8)
+                    combined_u8 = cv2.morphologyEx(combined_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+                    combined_u8 = _keep_significant_components(combined_u8, min_rel_area=0.22)
+                    combined_u8 = _smooth_outline_fill(combined_u8, eps_frac=0.005)
+                    # Strip any flat table pixels introduced along smoothed polygon chords outside the object
+                    combined_u8[flat_bg & (fg_core_u8 == 0)] = 0
+                    combined_u8 = _smooth_outline_fill(combined_u8, eps_frac=0.004)
+                else:
+                    combined_u8 = fg_core_u8
 
                 depth_cov = float(np.sum(combined_u8 > 0)) / bbox_area
-                if 0.06 <= depth_cov <= 0.94:
+                if 0.06 <= depth_cov <= 0.90:
                     full = np.zeros((H, W), dtype=np.uint8)
                     full[y1:y2, x1:x2] = combined_u8
                     return full, "depth_hybrid", depth_cov
@@ -519,9 +526,10 @@ def extract_candidates(
             mobilesam_model=mobilesam_model,
         )
         px_area = int(np.sum(mask > 0))
-        # Ultra-low confidence tail (< 0.08) must be backed by real 3D elevation above table
-        if precomputed_detections is None and conf < 0.08 and (m_src != "depth_hybrid" or px_area < 1200):
-            continue
+        # Ultra-low confidence tail (< 0.08) must be a bounded 3D object (rejects giant background ghosts)
+        if precomputed_detections is None and conf < 0.08:
+            if m_src != "depth_hybrid" or px_area < 1200 or px_area > int(0.30 * H * W) or not (0.15 <= d_cov <= 0.78):
+                continue
         c_cam, c_base, ext_mm = _compute_3d_stats(
             mask=mask,
             bbox=(x1, y1, x2, y2),

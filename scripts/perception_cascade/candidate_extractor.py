@@ -531,9 +531,16 @@ def extract_candidates(
             mobilesam_model=mobilesam_model,
         )
         px_area = int(np.sum(mask > 0))
+        # --- BEGIN OPTIONAL FILTER: >40% frame-area background guard (comment out lines below to disable) ---
+        if precomputed_detections is None:
+            _rect_area = float((x2 - x1) * (y2 - y1))
+            _frame_area = float(H * W)
+            if _rect_area > 0.40 * _frame_area or px_area > int(0.35 * _frame_area):
+                continue
+        # --- END OPTIONAL FILTER: >40% frame-area background guard ---
         # Ultra-low confidence tail (< 0.08) must be a bounded 3D object (rejects giant background ghosts)
         if precomputed_detections is None and conf < 0.08:
-            if m_src != "depth_hybrid" or px_area < 1200 or px_area > int(0.30 * H * W) or not (0.15 <= d_cov <= 0.78):
+            if m_src != "depth_hybrid" or px_area < 1200 or not (0.15 <= d_cov <= 0.78):
                 continue
         c_cam, c_base, ext_mm = _compute_3d_stats(
             mask=mask,

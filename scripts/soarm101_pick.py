@@ -857,7 +857,20 @@ def cartesian_approach(robot, target: dict, step_size=1.0, step_delay=0.025):
     if max_delta < 0.5:
         return
 
-    L1, L2, L3 = 115.8, 135.0, 149.0
+    # Step 1: Rotate pan (left/right swing) and wrist_roll (wrist twist) FIRST while lifted high,
+    # so the arm lines up above the target before descending and does not sweep sideways into it.
+    if cur.get("shoulder_lift.pos", -100.0) <= -45.0:
+        pre_align = dict(cur)
+        for j_pre in ("shoulder_pan.pos", "wrist_roll.pos", "gripper.pos"):
+            if j_pre in target:
+                pre_align[j_pre] = target[j_pre]
+        smooth_move(robot, pre_align, step_size=max(1.5, step_size * 1.5), step_delay=max(0.015, step_delay * 0.8))
+        cur = get_pos(robot)
+        max_delta = max(abs(target[j] - cur.get(j, 0.0)) for j in target)
+        if max_delta < 0.5:
+            return
+
+    L1, L2, L3 = IK_L1, IK_L2, IK_L3
 
     def _fk(pos):
         lift = pos.get("shoulder_lift.pos", 0.0)
@@ -3202,6 +3215,8 @@ def detect_with_rotation(model, frame: np.ndarray, conf: float = 0.20, iou: floa
     )
     has_upright_hit = upright_target_count > 0
     if has_upright_hit and not merge_rotated:
+        return results
+    if merge_rotated and upright_target_count >= 2:
         return results
 
     orig_h, orig_w = proc_frame.shape[:2]

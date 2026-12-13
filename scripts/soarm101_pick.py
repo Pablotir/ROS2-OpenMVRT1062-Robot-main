@@ -1357,10 +1357,12 @@ class RejectionCache3D:
                 e[3], e[4] = now, reason
                 if bbox is not None:
                     e[5] = tuple(bbox)
+                if len(e) > 6:
+                    e[6] = now
                 if extent_mm is not None and len(e) > 7:
                     e[7] = half_ext
                 if len(e) > 8:
-                    e[8] = min(float(e[8]), entry_ttl)
+                    e[8] = entry_ttl
                 if pan_deg is not None and len(e) > 9:
                     e[9] = float(pan_deg)
                 return
@@ -1395,23 +1397,28 @@ class RejectionCache3D:
                 if len(e) > 6:
                     e[6] += delta_s
 
-    def prune_vacated(self):
-        """Remove entries that have not been seen for >= vacate_s or exceeded entry ttl."""
+    def prune_vacated(self) -> int:
+        """Remove entries vacated for >= vacate_s or expired past ttl_lim. Returns count expired by TTL."""
         if not self._entries:
-            return
+            return 0
         now = time.time()
         kept = []
+        ttl_expired = 0
         for e in self._entries:
             created_t = e[6] if len(e) > 6 else e[3]
             ttl_lim = float(e[8]) if len(e) > 8 else float(self.max_ttl_s)
-            if (now - e[3]) <= self.vacate_s and (now - created_t) <= ttl_lim:
+            unseen_expired = (now - e[3]) > self.vacate_s
+            age_expired = (now - created_t) > ttl_lim
+            if not unseen_expired and not age_expired:
                 kept.append(e)
             else:
-                if e[0] is not None:
-                    print(f"   ♻️  Cleared vacated 3D rejection at ({e[0]:+.0f}, {e[1]:+.0f}, {e[2]:+.0f}) mm")
-                else:
-                    print(f"   ♻️  Cleared vacated 2D rejection at box={e[5]}")
+                loc_str = f"({e[0]:+.0f}, {e[1]:+.0f}, {e[2]:+.0f}) mm" if e[0] is not None else f"box={e[5]}"
+                tag = "vacated 3D" if (unseen_expired and e[0] is not None) else ("vacated 2D" if unseen_expired else "expired TTL")
+                if not unseen_expired:
+                    ttl_expired += 1
+                print(f"   ♻️  Cleared {tag} rejection at {loc_str}")
         self._entries = kept
+        return ttl_expired
 
 
 class SmolVLM2Verifier:
@@ -2238,8 +2245,24 @@ class PretrainedGraspEngine:
             y_thickness = np.cross(z_approach, x_closing)
 
         elif is_flat_lying:
-            pinch_centers[:, 0] = com[0]
-            pinch_centers[:, 1] = com[1]
+            pts_xy = P_obj[:, :2]
+            if pts_xy.shape[0] >= 3:
+                cov_xy = np.cov((pts_xy - com[:2]).T)
+                _, ev_xy = np.linalg.eigh(cov_xy)
+                u_maj_xy = ev_xy[:, -1]
+            else:
+                u_maj_xy = np.array([math.cos(q1_obj), math.sin(q1_obj)], dtype=np.float64)
+            u_maj_xy = u_maj_xy / max(1e-6, float(np.linalg.norm(u_maj_xy)))
+
+            s_proj = (pts_xy - com[:2]) @ u_maj_xy
+            s_span = float(np.percentile(s_proj, 90) - np.percentile(s_proj, 10))
+            half_len = min(40.0, 0.25 * max(20.0, s_span))
+            stations = np.array([-1.0, -0.5, 0.0, 0.5, 1.0], dtype=np.float64) * half_len
+            st_offsets = np.resize(stations, num_grasps)
+            np.random.shuffle(st_offsets)
+
+            pinch_centers[:, 0] = com[0] + st_offsets * u_maj_xy[0]
+            pinch_centers[:, 1] = com[1] + st_offsets * u_maj_xy[1]
             pinch_centers[:, 2] = float(np.clip(np.median(P_obj[:, 2]), tbl_ref + 25.0, tbl_ref + 38.0))
 
             cos_limit = float(np.clip((R_obj - 245.0) / 149.0, 0.0, 1.0))
@@ -2248,10 +2271,16 @@ class PretrainedGraspEngine:
             pitches = np.linspace(steepest_pitch_rad, shallowest_pitch_rad, num_grasps)
             np.random.shuffle(pitches)
 
-            close_rad = float(np.arctan2(v_main[1], v_main[0])) + math.pi / 2.0
-            x_close_base = np.array([math.cos(close_rad), math.sin(close_rad), 0.0])
-            u_rad = np.array([np.cos(q1_obj), np.sin(q1_obj), 0.0])
-            z_approach = np.stack([np.cos(pitches) * u_rad[0], np.cos(pitches) * u_rad[1], np.sin(pitches)], axis=-1)
+            close_rad_0 = float(np.arctan2(u_maj_xy[1], u_maj_xy[0])) + math.pi / 2.0
+            roll_offsets = np.radians([0.0, -15.0, 15.0, -30.0, 30.0, -45.0, 45.0, 90.0])
+            roll_jitters = np.resize(roll_offsets, num_grasps)
+            np.random.shuffle(roll_jitters)
+            close_rads = close_rad_0 + roll_jitters
+            x_close_base = np.stack([np.cos(close_rads), np.sin(close_rads), np.zeros(num_grasps)], axis=-1)
+
+            q1_cands = np.arctan2(pinch_centers[:, 1], pinch_centers[:, 0])
+            u_rad = np.stack([np.cos(q1_cands), np.sin(q1_cands), np.zeros(num_grasps)], axis=-1)
+            z_approach = np.stack([np.cos(pitches) * u_rad[:, 0], np.cos(pitches) * u_rad[:, 1], np.sin(pitches)], axis=-1)
             x_closing = x_close_base - np.sum(z_approach * x_close_base, axis=-1, keepdims=True) * z_approach
             x_closing /= (np.linalg.norm(x_closing, axis=-1, keepdims=True) + 1e-8)
             y_thickness = np.cross(z_approach, x_closing)
@@ -2318,20 +2347,36 @@ class VectorizedSO101GraspSolver:
                        q_current: Dict[str, float],
                        target_label: str = "bottle") -> Tuple[int, Dict[str, Any]]:
         N = T_grasps.shape[0]
+        T_grasps = T_grasps.copy()
         geom = classify_object_geometry(P_obj_base, target_label=target_label, Z_table=Z_table)
         is_flat_lying = geom["is_flat_lying"]
 
         if is_flat_lying:
-            com_post = geom["com"]
-            T_grasps[:, 0, 3] = com_post[0]
-            T_grasps[:, 1, 3] = com_post[1]
+            xy_min = np.min(P_obj_base[:, :2], axis=0)
+            xy_max = np.max(P_obj_base[:, :2], axis=0)
+            T_grasps[:, 0, 3] = np.clip(T_grasps[:, 0, 3], xy_min[0], xy_max[0])
+            T_grasps[:, 1, 3] = np.clip(T_grasps[:, 1, 3], xy_min[1], xy_max[1])
+            T_grasps[:, 2, 3] = np.clip(T_grasps[:, 2, 3], Z_table + 25.0, Z_table + 42.0)
 
-        T_wrist_targets, delta_lats, _ = self.apply_local_asymmetric_offset(
-            T_grasps, widths, Z_table, is_flat_lying=is_flat_lying
+        ik_prov, _ = self.project_6dof_to_5dof_and_solve_ik(
+            T_grasps, Z_table, widths=widths, is_flat_lying=is_flat_lying
+        )
+        slice_widths, straddle_ok, delta_lats, T_wrist_targets = self._evaluate_straddle_and_offset(
+            T_grasps=T_grasps,
+            ik_prov=ik_prov,
+            P_obj_base=P_obj_base,
+            widths=widths,
+            is_flat_lying=is_flat_lying,
         )
         ik_results, valid_mask = self.project_6dof_to_5dof_and_solve_ik(
             T_wrist_targets, Z_table, widths=widths, is_flat_lying=is_flat_lying
         )
+        if np.any(valid_mask & straddle_ok):
+            valid_mask = valid_mask & straddle_ok
+        elif np.any(valid_mask):
+            min_w_ok = float(np.min(slice_widths[valid_mask]))
+            valid_mask = valid_mask & (slice_widths <= min_w_ok + 8.0)
+
         best_idx, composite_scores, score_breakdown = self.score_and_select_optimal_grasp(
             ik_results=ik_results,
             T_grasps=T_grasps,
@@ -2341,6 +2386,7 @@ class VectorizedSO101GraspSolver:
             valid_mask=valid_mask,
             target_label=target_label,
             Z_table=Z_table,
+            slice_widths=slice_widths,
         )
 
         best_joint_dict = {
@@ -2361,12 +2407,76 @@ class VectorizedSO101GraspSolver:
             "composite_score": float(composite_scores[best_idx]),
             "score_breakdown": {k: float(v[best_idx]) for k, v in score_breakdown.items()},
             "delta_lat_mm": float(delta_lats[best_idx]),
+            "slice_width_mm": float(slice_widths[best_idx]),
             "delta_phi_deg": float(math.degrees(ik_results["delta_phi"][best_idx])),
             "pitch_deg": float(math.degrees(ik_results["theta_pitch"][best_idx])),
             "valid_candidate_count": int(np.sum(valid_mask)),
             "total_candidate_count": N,
         }
         return best_idx, result
+
+    @staticmethod
+    def _evaluate_straddle_and_offset(
+        T_grasps: np.ndarray,
+        ik_prov: Dict[str, np.ndarray],
+        P_obj_base: np.ndarray,
+        widths: Optional[np.ndarray],
+        is_flat_lying: bool,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Measure actual 3D object slice width across open jaws, filter poking slices, and center pocket."""
+        N = T_grasps.shape[0]
+        q1 = np.radians(-ik_prov["pan"] - PAN_ZERO_OFFSET_DEG)
+        p_rad = ik_prov["theta_pitch"]
+        u_rad = np.stack([np.cos(q1), np.sin(q1), np.zeros(N)], axis=-1)
+        n_plane = np.stack([-np.sin(q1), np.cos(q1), np.zeros(N)], axis=-1)
+        z_proj = np.cos(p_rad)[:, None] * u_rad
+        z_proj[:, 2] = np.sin(p_rad)
+        y_fk = np.cross(n_plane, z_proj)
+        d_roll = np.radians(ik_prov["roll"] - HARDWARE_NEUTRAL_ROLL_DEG)
+
+        # True physical direction moving jaw swings open relative to static horn in base frame
+        J_mov = np.cos(d_roll)[:, None] * n_plane + np.sin(d_roll)[:, None] * y_fk
+        J_mov_xy = J_mov[:, :2]
+        j_norm = np.linalg.norm(J_mov_xy, axis=-1, keepdims=True)
+        J_mov_xy = np.where(j_norm > 1e-4, J_mov_xy / np.maximum(j_norm, 1e-6), n_plane[:, :2])
+        Y_blade_xy = np.stack([-J_mov_xy[:, 1], J_mov_xy[:, 0]], axis=-1)
+
+        w_arr = np.broadcast_to(np.asarray(widths if widths is not None else 40.0, dtype=np.float64), (N,)).copy()
+        slice_widths = w_arr.copy()
+        slice_mids = np.zeros(N, dtype=np.float64)
+        pt_cnt = np.zeros(N, dtype=np.int32)
+
+        M_all = P_obj_base.shape[0]
+        if M_all >= 1:
+            step = max(1, M_all // 400)
+            P_xy = (P_obj_base[::step, :2] if M_all > 400 else P_obj_base[:, :2]).astype(np.float64)
+            dx = P_xy[None, :, 0] - T_grasps[:, 0, 3][:, None]
+            dy = P_xy[None, :, 1] - T_grasps[:, 1, 3][:, None]
+            s_mov = dx * J_mov_xy[:, 0][:, None] + dy * J_mov_xy[:, 1][:, None]
+            s_bld = dx * Y_blade_xy[:, 0][:, None] + dy * Y_blade_xy[:, 1][:, None]
+            in_corridor = (np.abs(s_bld) <= 24.0) & (np.abs(s_mov) <= 85.0)
+            pt_cnt = np.sum(in_corridor, axis=1).astype(np.int32)
+            for i in range(N):
+                if pt_cnt[i] >= 5:
+                    pts_i = s_mov[i, in_corridor[i]]
+                    s_lo, s_hi = np.percentile(pts_i, [5.0, 95.0])
+                    slice_widths[i] = float(s_hi - s_lo)
+                    slice_mids[i] = float(0.5 * (s_lo + s_hi))
+
+        min_req_pts = min(5, max(1, M_all // 2))
+        has_pts = (pt_cnt >= min_req_pts) if M_all >= 1 else np.ones(N, dtype=bool)
+        straddle_ok = has_pts & (slice_widths <= 68.0) & (np.abs(slice_mids) <= 35.0)
+
+        # Asymmetric pocket centering along +J_mov_xy: keeps stationary horn clear of object surface
+        is_steep_or_flat = is_flat_lying | (p_rad <= np.radians(-25.0))
+        flat_shift = slice_mids + np.clip(0.5 * slice_widths + 2.0, 15.0, 24.0)
+        stand_shift = np.clip(w_arr / 2.0 + 2.0, 15.0, 18.0)
+        delta_lats = np.where(is_steep_or_flat, flat_shift, stand_shift)
+
+        T_wrist_targets = T_grasps.copy()
+        T_wrist_targets[:, 0, 3] += delta_lats * J_mov_xy[:, 0]
+        T_wrist_targets[:, 1, 3] += delta_lats * J_mov_xy[:, 1]
+        return slice_widths, straddle_ok, delta_lats, T_wrist_targets
 
     def apply_local_asymmetric_offset(self,
                                       T_grasps: np.ndarray,
@@ -2496,7 +2606,8 @@ class VectorizedSO101GraspSolver:
                                        q_current: Dict[str, float],
                                        valid_mask: np.ndarray,
                                        target_label: str = "bottle",
-                                       Z_table: Optional[float] = None) -> Tuple[int, np.ndarray, Dict[str, np.ndarray]]:
+                                       Z_table: Optional[float] = None,
+                                       slice_widths: Optional[np.ndarray] = None) -> Tuple[int, np.ndarray, Dict[str, np.ndarray]]:
         N = T_grasps.shape[0]
         pinch_centers = T_grasps[:, :3, 3]
         geom = classify_object_geometry(P_obj_base, target_label=target_label, Z_table=Z_table)
@@ -2522,7 +2633,12 @@ class VectorizedSO101GraspSolver:
             S_height_com[theta_pitch_deg < -25.0] = -10.0
         elif is_flat_lying:
             dist_to_com = np.linalg.norm(pinch_centers - com, axis=-1)
-            S_height_com = np.exp(-(dist_to_com ** 2) / (2.0 * (15.0 ** 2)))
+            S_com_xy = np.exp(-(dist_to_com ** 2) / (2.0 * (45.0 ** 2)))
+            if slice_widths is not None:
+                S_straddle = np.exp(-((np.maximum(0.0, slice_widths - 28.0) / 28.0) ** 2))
+                S_height_com = 0.50 * S_com_xy + 0.50 * S_straddle
+            else:
+                S_height_com = S_com_xy
             if R_obj < 280.0:
                 S_height_com[theta_pitch_deg > -35.0] = -1e9
             else:
@@ -2555,7 +2671,7 @@ class VectorizedSO101GraspSolver:
 
         if is_flat_lying:
             cos_lim = float(np.clip((R_obj - 245.0) / 149.0, 0.0, 1.0))
-            best_lying_pitch = min(-15.0, -math.degrees(math.acos(cos_lim)) if cos_lim > 0.0 else -75.0)
+            best_lying_pitch = max(-62.0, min(-15.0, -math.degrees(math.acos(cos_lim)) if cos_lim > 0.0 else -62.0))
             S_level = np.exp(-((theta_pitch_deg - best_lying_pitch) ** 2) / (2.0 * (18.0 ** 2)))
         elif is_standing_cylinder:
             S_level = np.exp(-((theta_pitch_deg - (-5.0)) ** 2) / (2.0 * (12.0 ** 2)))
@@ -2633,6 +2749,7 @@ class ThreeStageAnyGraspPipeline:
             "Z_table_elevation_mm": Z_table,
             "table_normal": n_table,
             "delta_lat_mm": solver_result["delta_lat_mm"],
+            "slice_width_mm": solver_result["slice_width_mm"],
             "delta_phi_deg": solver_result["delta_phi_deg"],
             "pitch_deg": solver_result["pitch_deg"],
             "valid_candidates": solver_result["valid_candidate_count"],
@@ -2691,7 +2808,8 @@ def execute_tier2_anygrasp(robot,
         print(f"\n>> OPTIMAL 5-DoF GRASP SOLUTION ({plan['valid_candidates']}/{plan['total_candidates']} feasible):")
         print(f"   Pan={best_j['shoulder_pan.pos']:+.1f}° Lift={best_j['shoulder_lift.pos']:+.1f}° "
               f"Elb={best_j['elbow_flex.pos']:+.1f}° Wst={best_j['wrist_flex.pos']:+.1f}° "
-              f"Roll={best_j['wrist_roll.pos']:+.1f}° Pitch={plan['pitch_deg']:+.1f}°")
+              f"Roll={best_j['wrist_roll.pos']:+.1f}° Pitch={plan['pitch_deg']:+.1f}° "
+              f"SliceW={plan.get('slice_width_mm', 0.0):.0f}mm Lat={plan['delta_lat_mm']:+.0f}mm")
         return best_j, plan
     print(f"\n[TIER 2 REJECT] {plan['status']}\n")
     return None, plan
@@ -3793,6 +3911,7 @@ def run_pick_loop(
     record_trial: bool = False,
     tier3_min_log_odds: float = 0.20,
     tier3_min_margin: float = 0.15,
+    tier3_single_min_log_odds: float = 0.28,
     no_legacy_fallback: bool = False,
 ):
     global T_CAM_WRIST, TARGET_DESC, YOLO_CLASS_ID, TARGET_CLASS_IDS, _VLM_VERIFIER, HEADLESS
@@ -4002,7 +4121,7 @@ def run_pick_loop(
     STATE = "SEARCHING"
     sweep_dir = 1.0
     sweep_pan = START_POS["shoulder_pan.pos"]
-    rejection_cache = RejectionCache3D(radius_mm=35.0, vacate_s=4.0, max_ttl_s=20.0)
+    rejection_cache = RejectionCache3D(radius_mm=35.0, vacate_s=3.5, max_ttl_s=30.0)
     research_log = ResearchTrialLogger(enabled=True)
     trial_recorder = TrialRecorder(enabled=bool(record_trial and pipeline_mode == "cascade")) if _CASCADE_AVAILABLE else None
     _arm_is_stowed = [False]
@@ -4116,6 +4235,13 @@ def run_pick_loop(
                     else:
                         active_cands.append(c)
 
+                expired_n = rejection_cache.prune_vacated()
+                # Whenever >=2 objects are visible and at least one needs evaluation, score all visible
+                # candidates together so an un-expired neighbor cache never forces solo evaluation.
+                if active_cands and len(all_cands) >= 2 and cached_ids:
+                    active_cands = list(all_cands)
+                    cached_ids = set()
+
                 _last_vis_cands = list(all_cands)
                 _last_cached_ids = set(cached_ids)
                 display = _draw_candidate_overlays(display, all_cands, cached_ids=cached_ids)
@@ -4132,8 +4258,6 @@ def run_pick_loop(
                             if m_cnt > 0:
                                 dv_pct = 100.0 * float(np.sum(m_fg & (depth_raw > 0))) / float(m_cnt)
                         print(f"   🎭 [Mask] #{c.candidate_id} {c.raw_class} conf={c.confidence:.2f} src={c.mask_source} cov={c.depth_coverage:.2f} depth_valid={dv_pct:.1f}% area={c.pixel_area}px box={c.bbox}")
-
-                rejection_cache.prune_vacated()
 
                 if not active_cands:
                     if STATE == "SEARCHING" and SWEEP_ON_SEARCH:
@@ -4171,6 +4295,7 @@ def run_pick_loop(
                             n_raw=funnel_init.get("N_raw", len(all_cands)),
                             min_log_odds=tier3_min_log_odds,
                             min_margin=tier3_min_margin,
+                            single_min_log_odds=tier3_single_min_log_odds,
                         )
                     except Exception as exc:
                         cas_out["err"] = exc
@@ -4223,7 +4348,13 @@ def run_pick_loop(
                     )
 
                 if sel.winner is None:
-                    rej_ttl = 2.5 if sel.status == "REJECTED_AMBIGUOUS" else None
+                    max_lo = max((tl.debiased_log_odds for tl in sel.tier3_logits), default=-99.0)
+                    if sel.status == "REJECTED_AMBIGUOUS":
+                        rej_ttl = 2.5
+                    elif max_lo >= 0.14:
+                        rej_ttl = 4.0
+                    else:
+                        rej_ttl = None
                     for rej_c in active_cands:
                         rejection_cache.add(
                             rej_c.centroid_base_mm,
@@ -4237,6 +4368,60 @@ def run_pick_loop(
                     _last_cached_ids = set()
                     STATE = "SEARCHING"
                     continue
+
+                # Solo 2-frame temporal confirmation: block 1-frame noise spikes when only 1 candidate is evaluated
+                if len({tl.candidate_id for tl in sel.tier3_logits}) == 1 and sel.tier3_logits:
+                    lo1 = float(sel.winner.tier_scores.get("tier3_total_log_odds", 0.0))
+                    if lo1 < 0.55:
+                        time.sleep(0.10)
+                        c_conf, has_d_conf, _ = cap.read(wait_new=True, timeout=0.08)
+                        if c_conf is None or not has_d_conf:
+                            c_conf, has_d_conf, _ = cap.read(wait_new=False)
+                        if c_conf is not None and has_d_conf:
+                            d_conf, ds_conf = cap.get_raw_depth()
+                            cands2, f2 = extract_candidates(
+                                rgb_bgr=c_conf, depth_raw=d_conf, depth_scale=ds_conf, intrinsics=intr_dict,
+                                detector_model=model, target_spec=target_spec, conf_thresh=0.05, iou_thresh=0.55,
+                                mask_backend=mask_backend, mobilesam_model=mobilesam_model, height_thresh_mm=8.0,
+                                detect_fn=_detect_with_rotation_merged, cycle_one_rotation=False,
+                                T_cam_wrist=T_CAM_WRIST, q_joints=q_scan, fk_fn=forward_kinematics,
+                            )
+                            matched2 = next(
+                                (c2 for c2 in cands2 if compute_iou(list(c2.bbox), list(sel.winner.bbox)) >= 0.35),
+                                None,
+                            )
+                            if matched2 is None:
+                                print(f"   🔁 [Solo Confirm] target not stably re-detected (frame1={lo1:+.3f}) — rejecting.")
+                                rejection_cache.add(
+                                    sel.winner.centroid_base_mm, reason=target_spec.raw_query,
+                                    bbox=sel.winner.bbox, extent_mm=sel.winner.extent_mm, ttl_s=4.0, pan_deg=scan_pan,
+                                )
+                                STATE = "SEARCHING"
+                                continue
+                            sel2 = filter_candidates(
+                                candidates=[matched2], target_spec=target_spec, rgb_bgr=c_conf,
+                                vlm_backend=cascade_vlm_backend, clip_backend=cascade_clip_backend,
+                                policy=policy, enable_tier2=enable_tier2, vlm_batch_size=vlm_batch_size,
+                                debug_caption=False, n_raw=f2.get("N_raw", len(cands2)),
+                                min_log_odds=tier3_min_log_odds, min_margin=tier3_min_margin,
+                                single_min_log_odds=tier3_single_min_log_odds,
+                            )
+                            lo2 = float(sel2.tier3_logits[0].debiased_log_odds) if sel2.tier3_logits else -99.0
+                            mean_lo = 0.5 * (lo1 + lo2)
+                            print(f"   🔁 [Solo Confirm] frame1={lo1:+.3f} frame2={lo2:+.3f} mean={mean_lo:+.3f} (need >= {tier3_single_min_log_odds:.2f})")
+                            if sel2.winner is None or lo2 < tier3_single_min_log_odds or mean_lo < tier3_single_min_log_odds:
+                                rej_ttl = 4.0 if mean_lo >= 0.14 else None
+                                rejection_cache.add(
+                                    matched2.centroid_base_mm, reason=target_spec.raw_query,
+                                    bbox=matched2.bbox, extent_mm=matched2.extent_mm, ttl_s=rej_ttl, pan_deg=scan_pan,
+                                )
+                                STATE = "SEARCHING"
+                                continue
+                            sel = sel2
+                            active_cands = [matched2]
+                            color = c_conf
+                            depth_raw = d_conf
+                            d_scale = ds_conf
 
                 winner_mask, winner_box = build_target_mask(sel.winner, color.shape[:2])
                 x1, y1, x2, y2 = winner_box
@@ -4776,6 +4961,7 @@ def main():
     parser.add_argument("--describe", action="store_true", help="Alias for --debug-caption / legacy Stage 0a description")
     parser.add_argument("--record-trial", action="store_true", help="Save immutable offline replay trial bundles (rgb, depth, masks, logits)")
     parser.add_argument("--tier3-min-log-odds", type=float, default=0.20, help="Global Tier 3 minimum debiased log-odds threshold (default: 0.20)")
+    parser.add_argument("--tier3-single-min-log-odds", type=float, default=0.28, help="Global Tier 3 minimum debiased log-odds when only 1 candidate is evaluated (default: 0.28)")
     parser.add_argument("--tier3-min-margin", type=float, default=0.15, help="Global Tier 3 minimum margin over runner-up when >=2 candidates (default: 0.15)")
     parser.add_argument("--no-legacy-fallback", action="store_true", help="Abort and re-scan instead of falling back to Legacy Tier 2 when AnyGrasp/IK rejects")
     parser.add_argument("--headless", action="store_true", help="Disable OpenCV X11 window display")
@@ -4810,6 +4996,7 @@ def main():
         record_trial=args.record_trial,
         tier3_min_log_odds=args.tier3_min_log_odds,
         tier3_min_margin=args.tier3_min_margin,
+        tier3_single_min_log_odds=args.tier3_single_min_log_odds,
         no_legacy_fallback=args.no_legacy_fallback,
     )
 

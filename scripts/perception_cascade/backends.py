@@ -5,6 +5,22 @@ import cv2
 import numpy as np
 
 
+_GAMMA_LUT_VLM = np.array([min(255, int(((i / 255.0) ** (1.0 / 1.45)) * 255.0)) for i in range(256)], dtype=np.uint8)
+
+
+def _enhance_low_light_crop(bgr_img: np.ndarray) -> np.ndarray:
+    """Brighten dim D405 crops via gamma lift + LAB CLAHE so dark textures remain visible."""
+    if bgr_img is None or bgr_img.size == 0:
+        return bgr_img
+    if float(np.percentile(bgr_img, 35)) >= 115.0:
+        return bgr_img
+    lifted = cv2.LUT(bgr_img, _GAMMA_LUT_VLM)
+    lab = cv2.cvtColor(lifted, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.8, tileGridSize=(8, 8))
+    return cv2.cvtColor(cv2.merge((clahe.apply(l_ch), a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
+
 class SmolVLM2CascadeBackend:
     """Adapter exposing micro-batched counterbalanced A/B logit scoring for SmolVLM2."""
 
@@ -32,6 +48,7 @@ class SmolVLM2CascadeBackend:
     @staticmethod
     def _to_pil(bgr_img: np.ndarray):
         from PIL import Image as PILImage
+        bgr_img = _enhance_low_light_crop(bgr_img)
         ch, cw = bgr_img.shape[:2]
         if max(ch, cw) > 512:
             scale = 512.0 / float(max(ch, cw))

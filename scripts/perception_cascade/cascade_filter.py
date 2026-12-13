@@ -222,16 +222,20 @@ def build_tier3_view(rgb_bgr: np.ndarray, cand: Candidate, scope: str) -> np.nda
             cv2.rectangle(crop, (lx1, ly1), (lx2, ly2), (0, 255, 0), 2)
         return crop
 
-    # object_crop: tight crop with neutral mid-gray attenuation outside binary mask
+    # object_crop: tight crop with hole-filled outer silhouette mask and gentle outside attenuation
     pad_x = max(16, int(0.10 * bw))
     pad_y = max(16, int(0.10 * bh))
     vx1, vy1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
     vx2, vy2 = min(W, x2 + pad_x), min(H, y2 + pad_y)
     crop = rgb_bgr[vy1:vy2, vx1:vx2].copy()
     if cand.mask is not None and cand.mask.shape[:2] == (H, W) and np.any(cand.mask[y1:y2, x1:x2] > 0):
-        sub_m = cand.mask[vy1:vy2, vx1:vx2] > 0
+        sub_m_u8 = (cand.mask[vy1:vy2, vx1:vx2] > 0).astype(np.uint8) * 255
+        contours, _ = cv2.findContours(sub_m_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            cv2.drawContours(sub_m_u8, contours, -1, 255, thickness=-1)
+        sub_m = sub_m_u8 > 0
         neutral = np.full_like(crop, 128, dtype=np.uint8)
-        blended = (0.25 * crop.astype(np.float32) + 0.75 * neutral.astype(np.float32)).astype(np.uint8)
+        blended = (0.35 * crop.astype(np.float32) + 0.65 * neutral.astype(np.float32)).astype(np.uint8)
         crop = np.where(sub_m[:, :, None], crop, blended)
     return crop
 
@@ -380,6 +384,7 @@ def filter_candidates(
     n_raw: Optional[int] = None,
     min_log_odds: float = 0.20,
     min_margin: float = 0.15,
+    single_min_log_odds: Optional[float] = None,
 ) -> SelectionResult:
     """Filter and rank candidates strictly across Tier 1 -> Tier 2 -> Tier 3 with configurable early exit."""
     t_start = time.perf_counter()
@@ -553,8 +558,12 @@ def filter_candidates(
     if runner_lo is not None:
         winner.tier_scores["tier3_margin_over_runner_up"] = round(best_lo - runner_lo, 4)
 
+    # Stricter floor when only 1 candidate enters Tier 3 (no runner-up contrast to rely on)
+    solo_floor = float(single_min_log_odds) if single_min_log_odds is not None else max(float(min_log_odds), 0.28)
+    effective_floor = solo_floor if len(ranked) == 1 else float(min_log_odds)
+
     # Global noise-floor and ambiguity-margin guards
-    if best_lo < float(min_log_odds):
+    if best_lo < effective_floor:
         latencies["total_semantic_ms"] = (time.perf_counter() - t_start) * 1000.0
         return SelectionResult(
             winner=None, status="REJECTED_THRESHOLD", policy=policy,

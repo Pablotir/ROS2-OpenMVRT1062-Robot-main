@@ -538,6 +538,11 @@ def extract_candidates(
             if _rect_area > 0.40 * _frame_area or px_area > int(0.35 * _frame_area):
                 continue
         # --- END OPTIONAL FILTER: >40% frame-area background guard ---
+        # Drop small frame-border slivers barely poking into the viewport edge
+        if precomputed_detections is None:
+            on_border = (x1 <= 2 or y1 <= 2 or x2 >= W - 2 or y2 >= H - 2)
+            if on_border and px_area < 4500 and (min(x2 - x1, y2 - y1) < 95 or (d_cov < 0.08 and conf < 0.20)):
+                continue
         # Ultra-low confidence tail (< 0.08) must be a bounded 3D object (rejects giant background ghosts)
         if precomputed_detections is None and conf < 0.08:
             if m_src != "depth_hybrid" or px_area < 1200 or not (0.15 <= d_cov <= 0.78):

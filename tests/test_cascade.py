@@ -338,6 +338,83 @@ class TestCascadeFilterAndMicroBatching(unittest.TestCase):
         self.assertEqual(sel_win.winner.candidate_id, 0)
         self.assertEqual(sel_win.status, "SELECTED")
 
+        # 4) Stricter solo bar: +0.23 fails alone (< 0.28 solo floor) even though it passes with a clean runner-up (>= 0.20)
+        sel_solo_weak = filter_candidates(
+            [c0], spec, rgb,
+            vlm_backend=_MockBatchVLM({80: ("deformed", 0.23)}),
+            policy="strict",
+        )
+        self.assertIsNone(sel_solo_weak.winner)
+        self.assertEqual(sel_solo_weak.status, "REJECTED_THRESHOLD")
+
+        sel_pair_ok = filter_candidates(
+            [c0, c1], spec, rgb,
+            vlm_backend=_MockBatchVLM({80: ("deformed", 0.23), 200: ("deformed", 0.02)}),
+            policy="strict",
+        )
+        self.assertIsNotNone(sel_pair_ok.winner)
+        self.assertEqual(sel_pair_ok.winner.candidate_id, 0)
+
+        sel_solo_strong = filter_candidates(
+            [c0], spec, rgb,
+            vlm_backend=_MockBatchVLM({80: ("deformed", 0.33)}),
+            policy="strict",
+        )
+        self.assertIsNotNone(sel_solo_strong.winner)
+
+    def test_edge_sliver_drop_and_anti_poke_straddle_solver(self):
+        import soarm101_pick as sp
+
+        H, W = 480, 848
+        rgb = np.full((H, W, 3), 80, dtype=np.uint8)
+        depth = np.full((H, W), 340, dtype=np.uint16)
+        rgb[140:300, 100:340] = (180, 180, 180)
+        depth[145:295, 105:335] = 300
+        rgb[400:479, 200:260] = (180, 180, 180)
+        depth[405:479, 205:255] = 300
+
+        class _FakeDet:
+            def __init__(self, boxes):
+                self.boxes = boxes
+
+        class _FakeBox:
+            def __init__(self, xyxy, cls_id, conf):
+                self.xyxy = [np.array(xyxy, dtype=np.float32)]
+                self.cls = [np.array(cls_id)]
+                self.conf = [np.array(conf)]
+
+        def _fake_det_fn(*args, **kwargs):
+            return [_FakeDet([
+                _FakeBox([100, 140, 340, 300], 0, 0.35),  # Full object inside frame -> keep
+                _FakeBox([200, 400, 260, 479], 0, 0.10),  # Tiny bottom-border sliver (bh=79, area<4500) -> drop
+            ])]
+
+        spec = parse_query("deformed water bottle")
+        intr = {"fx": 425.0, "fy": 425.0, "cx": 424.0, "cy": 240.0, "width": W, "height": H}
+        cands, _ = extract_candidates(rgb, depth, 0.001, intr, None, spec, detect_fn=_fake_det_fn)
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0].bbox, (100, 140, 340, 300))
+
+        # Anti-poke solver check: wide flattened base (78mm) vs slim waist (42mm)
+        solver = sp.VectorizedSO101GraspSolver()
+        eng = sp.PretrainedGraspEngine.__new__(sp.PretrainedGraspEngine)
+        eng.num_samples = 100
+        eng.cgn_model = None
+        eng.trt_session = None
+        pts = []
+        for s_val in np.linspace(-75.0, 70.0, 35):
+            half_w = 39.0 if s_val < -5.0 else 21.0
+            for w_val in np.linspace(-half_w, half_w, 12):
+                pts.append([281.0 + w_val, 74.0 + s_val, -225.0 + 18.0 * float(np.sqrt(max(0.0, 1.0 - (w_val / (half_w + 2.0))**2)))])
+        P_cr = np.array(pts, dtype=np.float64)
+        T, sc, wd = eng._vectorized_antipodal_synthesis(P_cr, 100, "water bottle", Z_table=-215.0)
+        _, res = solver.solve_pipeline(T, sc, wd, P_cr, -215.0, sp._BASE, "water bottle")
+        self.assertGreater(res["valid_candidate_count"], 0)
+        self.assertLess(res["valid_candidate_count"], res["total_candidate_count"])
+        self.assertLess(res["slice_width_mm"], 55.0)
+        self.assertGreaterEqual(res["delta_lat_mm"], 15.0)
+        self.assertLessEqual(res["delta_lat_mm"], 24.0)
+
 
 class TestTrialRecorderAndOfflineEval(unittest.TestCase):
     def test_synthetic_end_to_end_record_and_eval_replay(self):

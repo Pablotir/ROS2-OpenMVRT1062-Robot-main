@@ -168,6 +168,11 @@ def _fit_local_support_depth(
     bg_lab_med: Optional[np.ndarray] = None
     if len(us) >= 24:
         ds = patch[vs, us]
+        # Exclude near-field chassis/manipulator pixels (< 140 mm) when table ring sits at >= 220 mm
+        if float(np.percentile(ds, 75)) >= 220.0:
+            far_keep = ds >= 140.0
+            if int(np.sum(far_keep)) >= 24:
+                vs, us, ds = vs[far_keep], us[far_keep], ds[far_keep]
         # Furthest 75% depths correspond to support surface rather than elevated neighbors
         d_cut = float(np.percentile(ds, 25))
         keep = ds >= d_cut

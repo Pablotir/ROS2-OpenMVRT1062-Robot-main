@@ -3171,13 +3171,13 @@ _GAMMA_LUT_14 = np.array([min(255, int(((i / 255.0) ** (1.0 / 1.45)) * 255.0)) f
 
 
 def _enhance_low_light(frame: np.ndarray) -> np.ndarray:
-    """Brighten dim indoor D405 frames via gamma lift + LAB CLAHE (median resists white paper glare)."""
-    if float(np.median(frame)) >= 115.0:
+    """Brighten dim indoor D405 frames via gamma lift + LAB CLAHE (35th pct resists bright borders)."""
+    if float(np.percentile(frame, 35)) >= 115.0:
         return frame
     lifted = cv2.LUT(frame, _GAMMA_LUT_14)
     lab = cv2.cvtColor(lifted, cv2.COLOR_BGR2LAB)
     l_ch, a_ch, b_ch = cv2.split(lab)
-    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+    clahe = cv2.createCLAHE(clipLimit=2.8, tileGridSize=(8, 8))
     return cv2.cvtColor(cv2.merge((clahe.apply(l_ch), a_ch, b_ch)), cv2.COLOR_LAB2BGR)
 
 
@@ -3193,10 +3193,14 @@ def detect_with_rotation(model, frame: np.ndarray, conf: float = 0.20, iou: floa
     with ctx:
         results = model(proc_frame, verbose=False, conf=conf, iou=iou, agnostic_nms=True)
 
-    has_upright_hit = (
-        results is not None and len(results) > 0 and results[0].boxes is not None and len(results[0].boxes) > 0
-        and (target_class_ids is None or any(int(b.cls[0].item()) in target_class_ids for b in results[0].boxes))
+    upright_boxes = []
+    if results is not None and len(results) > 0 and results[0].boxes is not None:
+        upright_boxes = list(results[0].boxes)
+    upright_target_count = sum(
+        1 for b in upright_boxes
+        if target_class_ids is None or int(b.cls[0].item()) in target_class_ids
     )
+    has_upright_hit = upright_target_count > 0
     if has_upright_hit and not merge_rotated:
         return results
 
@@ -3208,31 +3212,38 @@ def detect_with_rotation(model, frame: np.ndarray, conf: float = 0.20, iou: floa
         ("rot45", lambda img: cv2.warpAffine(img, cv2.getRotationMatrix2D((orig_w / 2.0, orig_h / 2.0), 45.0, 1.0), (orig_w, orig_h))),
         ("rot_neg45", lambda img: cv2.warpAffine(img, cv2.getRotationMatrix2D((orig_w / 2.0, orig_h / 2.0), -45.0, 1.0), (orig_w, orig_h))),
     ]
-    if cycle_one_rotation:
+    if merge_rotated and upright_target_count <= 1:
+        # Probe horizontal and +/-45-deg diagonal orientations together so a single upright
+        # object never prevents finding an adjacent lying/crushed object before Tier 3 runs.
+        to_try = [rotations[0], rotations[3], rotations[4]]
+    elif cycle_one_rotation:
         to_try = [rotations[_ROT_CYCLE_IDX % len(rotations)]]
         _ROT_CYCLE_IDX += 1
     else:
         to_try = rotations
 
+    combined_boxes = list(upright_boxes)
+    known_xyxy = [tuple(map(float, b.xyxy[0].tolist())) for b in upright_boxes]
+    found_any_rot = False
     for rot_name, rot_fn in to_try:
         with ctx:
             res_rot = model(rot_fn(proc_frame), verbose=False, conf=conf, iou=iou, agnostic_nms=True)
         if res_rot and len(res_rot) > 0 and res_rot[0].boxes is not None and len(res_rot[0].boxes) > 0:
             if target_class_ids is None or any(int(b.cls[0].item()) in target_class_ids for b in res_rot[0].boxes):
                 derot = derotate_detections(res_rot[0], rot_name, orig_w, orig_h)
-                if not has_upright_hit:
+                if not merge_rotated and not has_upright_hit:
                     return [derot]
-                # Merge non-overlapping rotated detections (e.g. sideways lying objects) alongside 0-deg hits
-                combined_boxes = list(results[0].boxes)
-                upright_xyxy = [tuple(map(float, b.xyxy[0].tolist())) for b in results[0].boxes]
+                found_any_rot = True
                 for rb in derot.boxes:
                     rc = int(rb.cls[0].item())
                     if target_class_ids is not None and rc not in target_class_ids:
                         continue
                     rbox = tuple(map(float, rb.xyxy[0].tolist()))
-                    if all(compute_iou(rbox, ubox) < 0.30 for ubox in upright_xyxy):
+                    if all(compute_iou(rbox, kbox) < 0.30 for kbox in known_xyxy):
                         combined_boxes.append(rb)
-                return [DetectionResult(combined_boxes)]
+                        known_xyxy.append(rbox)
+    if found_any_rot or combined_boxes:
+        return [DetectionResult(combined_boxes)] if combined_boxes else results
     return results
 
 

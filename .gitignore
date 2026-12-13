@@ -17,8 +17,10 @@ maps/*.db
 maps/*.pgm
 maps/*.yaml
 
-# Docker
+# Docker & Model Caches (host-persisted inside models/, never commit)
 .env
+models/hf_cache/
+models/.ultralytics/
 
 # Legacy VILA example files (kept locally for reference, excluded from git)
 setup_vila.sh

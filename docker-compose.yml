@@ -34,7 +34,8 @@ services:
       - DISPLAY=${DISPLAY}
       - XAUTHORITY=/tmp/.docker.xauth
       - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-      - HF_HOME=/root/.cache/huggingface
+      - HF_HOME=/root/ros2_ws/models/hf_cache
+      - YOLO_CONFIG_DIR=/root/ros2_ws/models/.ultralytics
     #user: "1000:1000"    # write files as pablo (not root) so maps/logs are accessible on host
     devices:
       - /dev/ttyTHS1:/dev/ttyTHS1                # STL-27L LiDAR (Jetson 40-pin UART Pins 8/10)
@@ -49,6 +50,7 @@ services:
       - ./logs:/root/ros2_ws/logs         # AI decision logs + captured frames
       - ./calibration:/root/ros2_ws/calibration # hand-eye calibration data
       - ./models:/root/ros2_ws/models     # YOLO .pt and .engine files
+      - ./models/hf_cache:/root/.cache/huggingface  # host-persisted SmolVLM2 / HuggingFace weights
       - ./setup_vila.sh:/root/ros2_ws/setup_vila.sh  # setup script
       - nano_llm_models:/root/.cache      # persist downloaded VILA model
       - /tmp/.X11-unix:/tmp/.X11-unix     # X11 display socket for RViz

@@ -93,6 +93,29 @@ os.environ["MALLOC_TRIM_THRESHOLD_"] = "0"
 os.environ["MALLOC_MMAP_THRESHOLD_"] = "131072"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+# Persist HuggingFace (SmolVLM2) and Ultralytics settings inside bind-mounted repo `models/`
+# so weights survive `docker compose down` / container rebuilds without re-downloading.
+def _configure_persistent_caches() -> None:
+    for cand_models in ("/root/ros2_ws/models", os.path.join(os.path.dirname(_SELF_SCRIPTS_DIR), "models")):
+        if os.path.isdir(cand_models) and os.access(cand_models, os.W_OK):
+            hf_dir = os.path.join(cand_models, "hf_cache")
+            yolo_cfg_dir = os.path.join(cand_models, ".ultralytics")
+            try:
+                os.makedirs(hf_dir, exist_ok=True)
+                os.makedirs(yolo_cfg_dir, exist_ok=True)
+                legacy_model = "/root/.cache/huggingface/hub/models--HuggingFaceTB--SmolVLM2-500M-Video-Instruct"
+                host_model = os.path.join(hf_dir, "hub", "models--HuggingFaceTB--SmolVLM2-500M-Video-Instruct")
+                if os.path.isdir(legacy_model) and not os.path.isdir(host_model):
+                    break  # Use existing container cache this run unless already migrated to host models/
+                os.environ["HF_HOME"] = hf_dir
+                os.environ.setdefault("YOLO_CONFIG_DIR", yolo_cfg_dir)
+            except Exception:
+                pass
+            break
+
+
+_configure_persistent_caches()
 if os.path.exists("/.dockerenv") and os.path.isdir("/root/.cache"):
     os.environ["HF_HOME"] = "/root/.cache/huggingface"
     os.environ.pop("TRANSFORMERS_CACHE", None)
@@ -1406,7 +1429,7 @@ class SmolVLM2Verifier:
                 print(f"   ⚠️  transformers {transformers.__version__} is too old for SmolVLM2 (needs >= 4.49.0).")
                 print("   👉 Run: pip3 install --upgrade \"transformers>=4.49.0\"")
                 from transformers import AutoModelForVision2Seq as _VLMAutoModel
-            print(f"🧠 Loading {self.model_id} ({self.device})...")
+            print(f"🧠 Loading {self.model_id} ({self.device}, cache={os.environ.get('HF_HOME', 'default')})...")
             self.processor = AutoProcessor.from_pretrained(self.model_id)
             if hasattr(self.processor, "tokenizer"):
                 self.processor.tokenizer.padding_side = "left"
@@ -3148,8 +3171,8 @@ _GAMMA_LUT_14 = np.array([min(255, int(((i / 255.0) ** (1.0 / 1.45)) * 255.0)) f
 
 
 def _enhance_low_light(frame: np.ndarray) -> np.ndarray:
-    """Brighten dim indoor D405 frames via gamma lift + LAB CLAHE."""
-    if float(np.mean(frame)) >= 115.0:
+    """Brighten dim indoor D405 frames via gamma lift + LAB CLAHE (median resists white paper glare)."""
+    if float(np.median(frame)) >= 115.0:
         return frame
     lifted = cv2.LUT(frame, _GAMMA_LUT_14)
     lab = cv2.cvtColor(lifted, cv2.COLOR_BGR2LAB)
@@ -3159,7 +3182,8 @@ def _enhance_low_light(frame: np.ndarray) -> np.ndarray:
 
 
 def detect_with_rotation(model, frame: np.ndarray, conf: float = 0.20, iou: float = 0.45,
-                         target_class_ids=None, cycle_one_rotation: bool = False):
+                         target_class_ids=None, cycle_one_rotation: bool = False,
+                         merge_rotated: bool = False):
     global _ROT_CYCLE_IDX
     if model is None or frame is None or frame.size == 0:
         return [DetectionResult([])]
@@ -3169,9 +3193,12 @@ def detect_with_rotation(model, frame: np.ndarray, conf: float = 0.20, iou: floa
     with ctx:
         results = model(proc_frame, verbose=False, conf=conf, iou=iou, agnostic_nms=True)
 
-    if results and len(results) > 0 and results[0].boxes is not None and len(results[0].boxes) > 0:
-        if target_class_ids is None or any(int(b.cls[0].item()) in target_class_ids for b in results[0].boxes):
-            return results
+    has_upright_hit = (
+        results is not None and len(results) > 0 and results[0].boxes is not None and len(results[0].boxes) > 0
+        and (target_class_ids is None or any(int(b.cls[0].item()) in target_class_ids for b in results[0].boxes))
+    )
+    if has_upright_hit and not merge_rotated:
+        return results
 
     orig_h, orig_w = proc_frame.shape[:2]
     rotations = [
@@ -3192,8 +3219,29 @@ def detect_with_rotation(model, frame: np.ndarray, conf: float = 0.20, iou: floa
             res_rot = model(rot_fn(proc_frame), verbose=False, conf=conf, iou=iou, agnostic_nms=True)
         if res_rot and len(res_rot) > 0 and res_rot[0].boxes is not None and len(res_rot[0].boxes) > 0:
             if target_class_ids is None or any(int(b.cls[0].item()) in target_class_ids for b in res_rot[0].boxes):
-                return [derotate_detections(res_rot[0], rot_name, orig_w, orig_h)]
+                derot = derotate_detections(res_rot[0], rot_name, orig_w, orig_h)
+                if not has_upright_hit:
+                    return [derot]
+                # Merge non-overlapping rotated detections (e.g. sideways lying objects) alongside 0-deg hits
+                combined_boxes = list(results[0].boxes)
+                upright_xyxy = [tuple(map(float, b.xyxy[0].tolist())) for b in results[0].boxes]
+                for rb in derot.boxes:
+                    rc = int(rb.cls[0].item())
+                    if target_class_ids is not None and rc not in target_class_ids:
+                        continue
+                    rbox = tuple(map(float, rb.xyxy[0].tolist()))
+                    if all(compute_iou(rbox, ubox) < 0.30 for ubox in upright_xyxy):
+                        combined_boxes.append(rb)
+                return [DetectionResult(combined_boxes)]
     return results
+
+
+def _detect_with_rotation_merged(model, frame: np.ndarray, conf: float = 0.20, iou: float = 0.45,
+                                 target_class_ids=None, cycle_one_rotation: bool = True):
+    return detect_with_rotation(
+        model, frame, conf=conf, iou=iou, target_class_ids=target_class_ids,
+        cycle_one_rotation=cycle_one_rotation, merge_rotated=True,
+    )
 
 
 def merge_nearby_boxes(boxes: List[Tuple[int, int, int, int]], gap_px: int = 18) -> List[Tuple[int, int, int, int]]:
@@ -4023,7 +4071,7 @@ def run_pick_loop(
                     mask_backend=mask_backend,
                     mobilesam_model=mobilesam_model,
                     height_thresh_mm=8.0,
-                    detect_fn=detect_with_rotation,
+                    detect_fn=_detect_with_rotation_merged,
                     cycle_one_rotation=True,
                     T_cam_wrist=T_CAM_WRIST,
                     q_joints=q_scan,

@@ -3280,12 +3280,21 @@ def derotate_detections(raw_result, rot_type: str, orig_w: int, orig_h: int) -> 
         elif rot_type in ("rot45", "rot_neg45"):
             angle = 45.0 if rot_type == "rot45" else -45.0
             M_inv = cv2.getRotationMatrix2D((orig_w / 2.0, orig_h / 2.0), -angle, 1.0)
-            pts = np.array([[bx1, by1], [bx2, by1], [bx2, by2], [bx1, by2]], dtype=np.float32)
-            orig_pts = cv2.transform(pts.reshape(1, -1, 2), M_inv)[0]
-            nx1, ny1 = float(np.clip(np.min(orig_pts[:, 0]), 0, orig_w - 1)), float(np.clip(np.min(orig_pts[:, 1]), 0, orig_h - 1))
-            nx2, ny2 = float(np.clip(np.max(orig_pts[:, 0]), 0, orig_w - 1)), float(np.clip(np.max(orig_pts[:, 1]), 0, orig_h - 1))
             if poly is not None and len(poly) > 0:
-                new_masks_xy.append(cv2.transform(poly.reshape(1, -1, 2), M_inv)[0])
+                derot_poly = cv2.transform(poly.reshape(1, -1, 2), M_inv)[0]
+                new_masks_xy.append(derot_poly)
+                nx1 = float(np.clip(np.min(derot_poly[:, 0]), 0, orig_w - 1))
+                ny1 = float(np.clip(np.min(derot_poly[:, 1]), 0, orig_h - 1))
+                nx2 = float(np.clip(np.max(derot_poly[:, 0]), 0, orig_w - 1))
+                ny2 = float(np.clip(np.max(derot_poly[:, 1]), 0, orig_h - 1))
+            else:
+                pts = np.array([[bx1, by1], [bx2, by1], [bx2, by2], [bx1, by2]], dtype=np.float32)
+                orig_pts = cv2.transform(pts.reshape(1, -1, 2), M_inv)[0]
+                cx_p, cy_p = float(np.mean(orig_pts[:, 0])), float(np.mean(orig_pts[:, 1]))
+                hw_p = 0.78 * 0.5 * float(np.max(orig_pts[:, 0]) - np.min(orig_pts[:, 0]))
+                hh_p = 0.78 * 0.5 * float(np.max(orig_pts[:, 1]) - np.min(orig_pts[:, 1]))
+                nx1, ny1 = float(np.clip(cx_p - hw_p, 0, orig_w - 1)), float(np.clip(cy_p - hh_p, 0, orig_h - 1))
+                nx2, ny2 = float(np.clip(cx_p + hw_p, 0, orig_w - 1)), float(np.clip(cy_p + hh_p, 0, orig_h - 1))
         else:
             nx1, ny1, nx2, ny2 = bx1, by1, bx2, by2
             if poly is not None:

@@ -178,6 +178,19 @@ class TestHybridMaskingAndFragments(unittest.TestCase):
         ])
         self.assertEqual(len(separated), 2)
 
+        # Two parallel diagonal instances (overlapping AABB corners) must NEVER merge into one box
+        diag_sep = merge_same_object_fragments([
+            (107, 156, 360, 320, 0.45),
+            (200, 225, 370, 417, 0.14),
+            (103, 155, 434, 453, 0.09),
+        ])
+        self.assertEqual(len(diag_sep), 2)
+        diag_two = merge_same_object_fragments([
+            (107, 156, 360, 320, 0.45),
+            (200, 225, 370, 417, 0.14),
+        ])
+        self.assertEqual(len(diag_two), 2)
+
         # Slanted perspective 1/Z plane + interior 0-depth hole must fill cleanly without flat-corner bleed
         H, W = 240, 320
         yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)

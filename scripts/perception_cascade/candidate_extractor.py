@@ -44,34 +44,43 @@ def resolve_repo_model_path(model_name_or_path: str) -> Optional[str]:
 def _suppress_composite_boxes(
     boxes_with_scores: Sequence[Tuple[int, int, int, int, float]],
 ) -> List[Tuple[int, int, int, int, float]]:
-    """Discard loose outer detections that wrap >=2 distinct non-overlapping sub-detections."""
-    if len(boxes_with_scores) <= 2:
+    """Discard loose outer detections that wrap >=2 distinct objects or 1 much tighter high-conf object."""
+    if len(boxes_with_scores) <= 1:
         return list(boxes_with_scores)
     kept: List[Tuple[int, int, int, int, float]] = []
     for i, (bx1, by1, bx2, by2, bconf) in enumerate(boxes_with_scores):
-        b_area = float(max(1, (bx2 - bx1) * (by2 - by1)))
+        bw, bh = max(1, bx2 - bx1), max(1, by2 - by1)
+        b_area = float(bw * bh)
         children: List[Tuple[int, int, int, int, float]] = []
+        drop_loose_outer = False
         for j, (ax1, ay1, ax2, ay2, aconf) in enumerate(boxes_with_scores):
             if i == j:
                 continue
-            a_area = float(max(1, (ax2 - ax1) * (ay2 - ay1)))
-            if a_area >= 0.85 * b_area:
+            aw, ah = max(1, ax2 - ax1), max(1, ay2 - ay1)
+            a_area = float(aw * ah)
+            if a_area >= 0.82 * b_area:
                 continue
             ix = max(0, min(bx2, ax2) - max(bx1, ax1))
             iy = max(0, min(by2, ay2) - max(by1, ay1))
-            if float(ix * iy) / a_area >= 0.65:
+            inter = float(ix * iy)
+            if (inter / a_area) >= 0.55:
                 children.append((ax1, ay1, ax2, ay2, aconf))
-        is_composite = False
-        if len(children) >= 2:
+                if a_area <= 0.58 * b_area and bconf < 0.45 * aconf:
+                    drop_loose_outer = True
+        is_composite = drop_loose_outer
+        if not is_composite and len(children) >= 2:
             for p in range(len(children)):
                 for q in range(p + 1, len(children)):
                     c1, c2 = children[p], children[q]
+                    w1, h1 = max(1, c1[2] - c1[0]), max(1, c1[3] - c1[1])
+                    w2, h2 = max(1, c2[2] - c2[0]), max(1, c2[3] - c2[1])
                     ix = max(0, min(c1[2], c2[2]) - max(c1[0], c2[0]))
                     iy = max(0, min(c1[3], c2[3]) - max(c1[1], c2[1]))
                     inter = float(ix * iy)
-                    a1 = float(max(1, (c1[2] - c1[0]) * (c1[3] - c1[1])))
-                    a2 = float(max(1, (c2[2] - c2[0]) * (c2[3] - c2[1])))
-                    if (inter / max(1.0, a1 + a2 - inter)) < 0.15:
+                    a1, a2 = float(w1 * h1), float(w2 * h2)
+                    c_iou = inter / max(1.0, a1 + a2 - inter)
+                    dc = math.hypot(0.5 * (c1[0] + c1[2]) - 0.5 * (c2[0] + c2[2]), 0.5 * (c1[1] + c1[3]) - 0.5 * (c2[1] + c2[3]))
+                    if c_iou < 0.35 or dc >= 0.30 * max(w1, h1, w2, h2):
                         is_composite = True
                         break
                 if is_composite:
@@ -85,9 +94,9 @@ def merge_same_object_fragments(
     boxes_with_scores: Sequence[Tuple[int, int, int, int, float]],
     gap_px: int = 18,
 ) -> List[Tuple[int, int, int, int, float]]:
-    """Merge only overlapping boxes or small collinear sub-fragments of one object.
+    """Merge duplicate detections or small collinear fragments of one object.
 
-    Never bridges separate neighboring full-size instances sitting side-by-side.
+    Never merges two comparable-size adjacent or parallel diagonal instances whose centers are separated.
     """
     filtered = _suppress_composite_boxes(boxes_with_scores)
     if len(filtered) <= 1:
@@ -115,16 +124,19 @@ def merge_same_object_fragments(
                 inter = ix * iy
                 iou = inter / float(max(1, area_a + area_b - inter))
                 contain = inter / float(max(1, min(area_a, area_b)))
-                small_frag = min(area_a, area_b) < 0.55 * max(area_a, area_b)
+                small_frag = min(area_a, area_b) < 0.42 * max(area_a, area_b)
                 vert_gap = max(0, max(ay1, by1) - min(ay2, by2))
                 horiz_gap = max(0, max(ax1, bx1) - min(ax2, bx2))
                 x_ov_frac = ix / float(max(1, min(aw, bw)))
                 y_ov_frac = iy / float(max(1, min(ah, bh)))
+                dc = math.hypot(0.5 * (ax1 + ax2) - 0.5 * (bx1 + bx2), 0.5 * (ay1 + ay2) - 0.5 * (by1 + by2))
+                same_center = dc <= 0.30 * max(aw, ah, bw, bh)
                 should_merge = (
-                    (iou >= 0.25)
-                    or (contain >= 0.45)
-                    or (small_frag and x_ov_frac >= 0.55 and vert_gap <= gap_px)
-                    or (small_frag and y_ov_frac >= 0.55 and horiz_gap <= gap_px)
+                    (iou >= 0.50)
+                    or (same_center and (iou >= 0.25 or contain >= 0.55))
+                    or (small_frag and contain >= 0.72)
+                    or (small_frag and x_ov_frac >= 0.60 and vert_gap <= gap_px)
+                    or (small_frag and y_ov_frac >= 0.60 and horiz_gap <= gap_px)
                 )
                 if should_merge:
                     ax1, ay1 = min(ax1, bx1), min(ay1, by1)
@@ -366,7 +378,7 @@ def extract_hybrid_mask(
                     gray_blur = cv2.GaussianBlur(cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY), (5, 5), 0)
                     edges = cv2.Canny(gray_blur, 45, 130)
                     flat_bg = valid_roi & (elev_smooth < 5.0)
-                    near_band = cv2.dilate(fg_core_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))) > 0
+                    near_band = cv2.dilate(fg_core_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 0
                     non_shadow = np.ones(roi_d.shape, dtype=bool)
                     if bg_lab_med is not None:
                         l_ch = cv2.GaussianBlur(cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB)[:, :, 0], (5, 5), 0).astype(np.float32)

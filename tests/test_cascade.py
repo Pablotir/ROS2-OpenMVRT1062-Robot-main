@@ -429,6 +429,69 @@ class TestCascadeFilterAndMicroBatching(unittest.TestCase):
         self.assertLessEqual(res["delta_lat_mm"], 24.0)
 
 
+class TestStandingGeometryPromptIndependence(unittest.TestCase):
+    def test_tall_upright_unseen_label_gets_level_waist_grasp(self):
+        import soarm101_pick
+
+        z_tbl = -225.0
+        zs = np.linspace(-220.0, -50.0, 28)
+        th = np.linspace(-np.pi, np.pi, 24)
+        zz, tt = np.meshgrid(zs, th)
+        P_tall = np.stack([
+            270.0 + 31.0 * np.cos(tt).ravel(),
+            40.0 + 31.0 * np.sin(tt).ravel(),
+            zz.ravel(),
+        ], axis=-1)
+
+        for label in ("water bottle", "pink sports drink", "unseen item"):
+            geom = soarm101_pick.classify_object_geometry(P_tall, target_label=label, Z_table=z_tbl)
+            self.assertTrue(geom["is_standing_cylinder"], f"Failed standing classification for {label!r}")
+            self.assertFalse(geom["is_flat_lying"])
+
+        # Candidate mix: steeply plunging grasps (like unguided CGN outputs) vs level waist grasps
+        solver = soarm101_pick.VectorizedSO101GraspSolver()
+        engine = object.__new__(soarm101_pick.PretrainedGraspEngine)
+        engine.num_samples = 40
+        T_syn, sc_syn, w_syn = soarm101_pick.PretrainedGraspEngine._vectorized_antipodal_synthesis(
+            engine, P_tall, 40, target_label="pink sports drink", Z_table=z_tbl
+        )
+        # Add competing plunging candidates at -55 deg near bottom
+        T_plunge = T_syn[:10].copy()
+        q_obj = np.arctan2(40.0, 270.0)
+        p_steep = np.radians(-55.0)
+        u_rx, u_ry = np.cos(q_obj), np.sin(q_obj)
+        u_tx, u_ty = -np.sin(q_obj), np.cos(q_obj)
+        z_app = np.array([np.cos(p_steep) * u_rx, np.cos(p_steep) * u_ry, np.sin(p_steep)])
+        x_cls = np.array([u_tx, u_ty, 0.0])
+        y_thk = np.cross(z_app, x_cls)
+        T_plunge[:, :3, 0] = x_cls
+        T_plunge[:, :3, 1] = y_thk
+        T_plunge[:, :3, 2] = z_app
+        T_plunge[:, :3, 3] = [270.0, 40.0, -185.0]
+        sc_plunge = np.full(10, 0.99, dtype=np.float64)
+        w_plunge = np.full(10, 45.0, dtype=np.float64)
+
+        T_all = np.concatenate([T_plunge, T_syn], axis=0)
+        sc_all = np.concatenate([sc_plunge, sc_syn], axis=0)
+        w_all = np.concatenate([w_plunge, w_syn], axis=0)
+
+        q_curr = {"shoulder_pan.pos": 0.0, "shoulder_lift.pos": -45.0, "elbow_flex.pos": 80.0, "wrist_flex.pos": 30.0, "wrist_roll.pos": 0.0}
+        _, res = solver.solve_pipeline(T_all, sc_all, w_all, P_tall, z_tbl, q_curr, target_label="pink sports drink")
+        self.assertGreaterEqual(res["pitch_deg"], -15.0)
+        self.assertGreaterEqual(res["best_wrist_pose"][2, 3], z_tbl + 45.0)
+
+        # Lying flat/crumpled object with the same unseen label remains flat_lying
+        xl, thl = np.meshgrid(np.linspace(210.0, 310.0, 20), np.linspace(0.0, np.pi, 16))
+        P_lying = np.stack([
+            xl.ravel(),
+            20.0 + 25.0 * np.cos(thl).ravel(),
+            z_tbl + 25.0 * np.sin(thl).ravel(),
+        ], axis=-1)
+        geom_lying = soarm101_pick.classify_object_geometry(P_lying, target_label="pink sports drink", Z_table=z_tbl)
+        self.assertFalse(geom_lying["is_standing_cylinder"])
+        self.assertTrue(geom_lying["is_flat_lying"])
+
+
 class TestTrialRecorderAndOfflineEval(unittest.TestCase):
     def test_synthetic_end_to_end_record_and_eval_replay(self):
         tmp_dir = tempfile.mkdtemp(prefix="cascade_eval_")

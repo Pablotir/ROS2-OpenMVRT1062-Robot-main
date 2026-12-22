@@ -2022,17 +2022,11 @@ def classify_object_geometry(P_obj_base: np.ndarray,
     z_span_obj = float(np.ptp(P_obj_base[:, 2]))
     tbl_ref = Z_table if Z_table is not None else float(np.min(P_obj_base[:, 2]) - 5.0)
     h_above_table = float(np.max(P_obj_base[:, 2]) - tbl_ref)
-    is_cylinder_name = any(kw in str(target_label).lower() for kw in ["bottle", "can", "flask", "cup", "mug"])
-
-    if is_cylinder_name:
-        # A standing cylinder has its long axis vertical (|v_main[2]| >= 0.50)
-        # and meaningful vertical span (>= 65mm). Relying on z_span_obj avoids
-        # misclassifying standing bottles as lying when table Z varies.
-        is_standing_cylinder = (abs(v_main[2]) >= 0.50) and (z_span_obj >= 65.0)
-        is_flat_lying = not is_standing_cylinder
-    else:
-        is_standing_cylinder = False
-        is_flat_lying = (abs(v_main[2]) < 0.45) or (z_span_obj < 35.0 and h_above_table < 45.0)
+    # Domain-agnostic 3D geometry classification: any tall upright object
+    # (vertical major axis |v_main[2]| >= 0.50 and vertical span >= 65 mm)
+    # receives level standing-waist grasps regardless of prompt noun.
+    is_standing_cylinder = (abs(v_main[2]) >= 0.50) and (z_span_obj >= 65.0)
+    is_flat_lying = not is_standing_cylinder
 
     is_standing_or_tilted = (abs(v_main[2]) > 0.35) or (z_span_obj >= 35.0) or is_standing_cylinder
     is_tall_elongated = is_standing_cylinder or (is_standing_or_tilted and not is_flat_lying and (aspect_ratio >= 1.25) and (L_major >= 50.0))
@@ -2231,9 +2225,9 @@ class PretrainedGraspEngine:
             z_top = float(np.percentile(P_obj[:, 2], 95))
             z_bot = float(np.min(P_obj[:, 2]))
             h_span = max(10.0, z_top - z_bot)
-            waist_z = float(z_bot + 0.48 * h_span)
-            min_z = float(tbl_ref + 40.0)
-            max_z = float(z_top - max(40.0, 0.40 * h_span))
+            waist_z = float(z_bot + 0.55 * h_span)
+            min_z = float(tbl_ref + 45.0)
+            max_z = float(z_top - max(30.0, 0.32 * h_span))
             pinch_centers[:, 2] = float(np.clip(waist_z, min_z, max(min_z, max_z)))
 
             pitches = np.linspace(np.radians(0.0), np.radians(-12.0), num_grasps)
@@ -2305,7 +2299,7 @@ class PretrainedGraspEngine:
             pitches = np.linspace(np.radians(-30.0), np.radians(-55.0), num_grasps) if R_obj >= 250.0 else np.linspace(np.radians(-88.0), np.radians(-70.0), num_grasps)
             np.random.shuffle(pitches)
 
-            if any(kw in str(target_label).lower() for kw in ["bottle", "can", "flask", "cup", "mug"]) or geom["z_span_obj"] >= 35.0:
+            if geom["z_span_obj"] >= 35.0:
                 x_close_base = np.array([-np.sin(q1_obj), np.cos(q1_obj), 0.0])
             else:
                 close_rad = np.arctan2(v_main[1], v_main[0]) + math.pi / 2.0
@@ -2626,10 +2620,10 @@ class VectorizedSO101GraspSolver:
         R_obj = math.hypot(com[0], com[1])
 
         if is_standing_cylinder:
-            S_height_com = np.exp(-((h_rel - 0.52) ** 2) / (2.0 * (0.12 ** 2)))
+            S_height_com = np.exp(-((h_rel - 0.55) ** 2) / (2.0 * (0.12 ** 2)))
             cap_guard_dist = max(25.0, 0.25 * total_height)
             S_height_com[(dist_from_top_cap_mm < cap_guard_dist) | (h_rel > 0.75)] = -10.0
-            S_height_com[pinch_centers[:, 2] < (tbl_ref + 35.0)] = -10.0
+            S_height_com[pinch_centers[:, 2] < (tbl_ref + 40.0)] = -10.0
             S_height_com[theta_pitch_deg < -25.0] = -10.0
         elif is_flat_lying:
             dist_to_com = np.linalg.norm(pinch_centers - com, axis=-1)
